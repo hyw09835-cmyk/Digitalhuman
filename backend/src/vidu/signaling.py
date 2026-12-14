@@ -40,8 +40,11 @@ TYPE_CONN_INIT, TYPE_CONN_INIT_ACK = 1, 2
 TYPE_HANGUP, TYPE_FORCE_HANGUP = 5, 6
 TYPE_INTERRUPT, TYPE_INPUT_TEXT, TYPE_OUTPUT_TEXT = 7, 9, 10
 TYPE_PROMPT_OPERATION = 11        # 参考图切换/清除(R2V 参考生): 换装 / 拿起指定商品 / 换背景
-TYPE_PROMPT_OPERATION_ACK = 12    # 参考图回执: {"prompt_operation_ack": {"success": true}}
-TYPE_PROMPT_OPERATION_ERR = 14    # 参考图错误(成功才走 12)
+TYPE_PROMPT_OPERATION_ACK = 12    # 接收回执(非最终画面结果)
+TYPE_PROMPT_OPERATION_ERR = 14    # 参考图错误(旧协议)
+TYPE_BASELINE_RESET = 15          # 画面姿态复位
+TYPE_SWITCH_AVATAR = 16           # 直播中切换形象(整套试穿照最稳)
+TYPE_CMD_RESULT = 104             # 指令最终执行结果(prompt_operation / baseline_reset / switch_avatar)
 
 # conn_init_ack.error_code 的处理分类
 RETRYABLE_CODES = {"NOT_READY"}
@@ -171,13 +174,14 @@ class ComponentSignaling:
 
     # ---------- 上行 ----------
 
-    async def _send(self, t: int, payload: dict) -> None:
+    async def _send(self, t: int, payload: dict) -> int:
         if self.ws is None:
             raise RuntimeError("WS 未连接")
         self.seq += 1
         self.last_send = time.time()
         await self.ws.send(json.dumps(envelope(t, self.live_id, payload, self.conn_id, self.seq),
                                       ensure_ascii=False))
+        return self.seq
 
     async def send_input_text(self, content: str) -> None:
         await self._send(TYPE_INPUT_TEXT, {"text_msg": {
@@ -193,16 +197,37 @@ class ComponentSignaling:
         await self._send(TYPE_INTERRUPT, {})
 
     async def prompt_operation(self, images: list[dict] | None = None,
-                               op_type: str = "switch") -> None:
-        """参考图操作(type11 prompt_operation): switch=挂上参考图 / remove=清除。
+                               op_type: str = "switch") -> int:
+        """参考图操作(type11): switch=挂参考图 / remove=清除。
 
-        服务端行为(2026-10-17 实测): **成功不回 ack**(数秒内画面自己变), 失败才回 type=14;
-        **不去重** → 别"没回执就重发"。images 每项: {image_uri, image_id, kind?, user_text?},
-        单次 1~3 张; kind ∈ object(手持物) / garment(换装, 实测**不传更稳**) / background(换背景)。"""
+        官方现行语义: type=12 只是接收回执; **最终画面结果看 type=104**
+        (payload.msg.source=prompt_operation)。不去重 → 别自动重发。
+        images 每项: {image_uri, image_id, kind?, user_text?}; 换装建议 kind=garment。
+        返回本次 seq_id, 便于关联 104。
+        """
         payload: dict = {"op_type": op_type or "switch"}
         if images:
             payload["images"] = images
-        await self._send(TYPE_PROMPT_OPERATION, {"prompt_operation": payload})
+        return await self._send(TYPE_PROMPT_OPERATION, {"prompt_operation": payload})
+
+    async def switch_avatar(self, *, avatar_id: str = "", image_uri: str = "",
+                            switch_videos: list[str] | None = None,
+                            switch_on_ready: bool = True) -> int:
+        """直播中切换形象(type16)。avatar_id / image_uri 二选一；最终结果看 type=104。"""
+        body: dict = {"switch_on_ready": bool(switch_on_ready)}
+        aid = str(avatar_id or "").strip()
+        uri = str(image_uri or "").strip()
+        if aid:
+            body["avatar_id"] = aid
+        elif uri:
+            body["image_uri"] = uri
+        else:
+            raise RuntimeError("switch_avatar 需要 avatar_id 或 image_uri")
+        if switch_videos:
+            body["switch_videos"] = list(switch_videos)[:10]
+        else:
+            body["switch_videos"] = []
+        return await self._send(TYPE_SWITCH_AVATAR, {"switch_avatar": body})
 
     async def hangup(self, reason: str = "client_hangup") -> None:
         await self._send(TYPE_HANGUP, {"hangup": {"hangup_reason": reason}})

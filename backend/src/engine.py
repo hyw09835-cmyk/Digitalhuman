@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import collections
 import json
 import os
@@ -52,7 +53,7 @@ def _ns() -> str:
 class Engine:
     # 代码版本标记: /api/health 会带出去 —— 用来确认"跑着的进程是不是最新代码"
     # (2026-10-09 反复出现"改了没生效"的误会: 进程内存里是启动那一刻的代码)
-    BUILD = "2026-10-17.prefetch.v14"
+    BUILD = "2026-12-14.bg-toggle.v27"
 
     def __init__(self):
         self.llm = llmmod.LLMClient(lambda: (appconf.load().get("llm") or {}))
@@ -170,7 +171,21 @@ class Engine:
         # ⚠️ 服务端成功不回执(数秒内画面自己变)、失败才回 type=14; 且**不去重**别重发。
         self._prompt_mounted: list[str] = []   # 当前挂着的参考图 image_id
         self._prompt_last: dict = {}           # 最近一次操作(op/images/at) 给页面显示状态
-        self._prompt_ack: dict = {}            # 最近一次服务端回执(type=12 ack success / type=14 错误)
+        self._prompt_ack: dict = {}            # type=12 接收回执(非最终画面)
+        self._prompt_result: dict = {}         # type=104 最终执行结果(官方以它为准)
+        self._prompt_lock = asyncio.Lock()     # 串行化单次 remove/switch 信令
+        self._dress_lock = asyncio.Lock()      # 整次「卸装→冷却→挂新图」原子会话
+        self._prompt_cool_until = 0.0          # remove 后冷却截止(epoch); 期内禁止抢跑 switch
+        self._prompt_holder = ""               # 当前占用换装权的角色(commerce/manual/…)
+        self._prompt_last_seq = 0              # 最近一次 type11/16 的 seq_id
+        self._avatar_switch: dict = {}         # 最近一次 switch_avatar 的 type104
+        self._avatar_switch_cool_until = 0.0   # 连续切形象最小间隔
+        # ---- 固定直播背景(S3 type11 kind=background) ----
+        self._bg_active = False
+        self._bg_cached_uri = ""               # 本场已上传的短链, 避免反复传
+        self._bg_last: dict = {}
+        self._bg_seq = 0                      # 每次挂景换新 image_id, 避免静默不生效
+        self._bg_ready = asyncio.Event()      # 开播首挂完成(专场等它再切人)
         # ---- 喂流权唯一握手(硬约束: 任意时刻最多一个任务在给 Vidu 喂 PCM) ----
         self._audio_gate = asyncio.Lock()               # 换主瞬间的互斥(不随喂流持有)
         self._audio_owner: asyncio.Task | None = None   # 当前喂流权持有者
@@ -250,9 +265,32 @@ class Engine:
         voices = self._voices()
         want = c.get("voice", "")
         if want in voices:
-            return voices[want]
-        return next(iter(voices.values()), {"name": "", "kind": "clone",
-                                            "ref_audio": "", "ref_text": ""})
+            base = voices[want]
+        else:
+            base = next(iter(voices.values()), {"name": "", "kind": "clone",
+                                                "ref_audio": "", "ref_text": ""})
+        # 带货专场等场景可临时抬高语速（edge rate / siliconflow speed）
+        ov = getattr(self, "_tts_rate_override", None)
+        if not ov:
+            return base
+        out = dict(base)
+        s = str(ov).strip()
+        if s.endswith("%") or s.startswith(("+", "-")) and "%" in s:
+            out["rate"] = s if s.startswith(("+", "-")) else f"+{s}"
+            # 同步给 speed 类引擎：+30% → 1.3
+            try:
+                pct = float(s.replace("%", "").replace("+", ""))
+                out["speed"] = max(0.5, min(2.5, 1.0 + pct / 100.0))
+            except Exception:  # noqa: BLE001
+                pass
+        else:
+            try:
+                spd = float(s)
+                out["speed"] = max(0.5, min(2.5, spd))
+                out["rate"] = f"{int(round((spd - 1.0) * 100)):+d}%"
+            except Exception:  # noqa: BLE001
+                out["rate"] = s
+        return out
 
     def _build_body(self, overrides: dict) -> tuple[dict, dict]:
         conf = appconf.load()
@@ -271,6 +309,11 @@ class Engine:
         act = conf.get("action") or {}
         if act.get("enabled") and not model.startswith("vidu-s3"):
             body["action"] = {"enabled": True, "library_id": str(act.get("library_id") or "0")}
+        # S3 官方静默小动作(创建时写入; 播报期间不插, 静默期自动动起来)
+        if model.startswith("vidu-s3"):
+            idle = self._idle_motion_body(conf)
+            if idle:
+                body["idle_motion"] = idle
         rtc_conf = conf.get("rtc") or {}
         mode = (overrides.get("mode") or rtc_conf.get("mode") or "managed").strip()
         extra = {"mode": mode}
@@ -331,6 +374,14 @@ class Engine:
                           f"请在新账号下建一个动作库并更新 config.action.library_id", flush=True)
                     self.tr_add("sys", "⚠ 动作库无权限：本次连线没带动作库，动作指令可能无效")
                     resp = await vu.create_component(body)
+                elif "idle_motion" in body and (
+                    "idle_motion" in _msg.lower() or "400" in _msg or "invalid" in _msg.lower()
+                ):
+                    # 组件版若暂不收 idle_motion → 去掉再建, 仍可用 type=9 / 编排驱动
+                    body.pop("idle_motion", None)
+                    print(f"[vidu] ⚠ idle_motion 不被接受 → 本次仅用 type9/编排驱动动作", flush=True)
+                    self.tr_add("sys", "⚠ 平台未接 idle_motion，改用编排动作")
+                    resp = await vu.create_component(body)
                 else:
                     raise
             live = resp.get("live") or {}
@@ -358,6 +409,13 @@ class Engine:
             self._prompt_mounted = []
             self._prompt_last = {}
             self._prompt_ack = {}
+            self._prompt_result = {}
+            self._prompt_last_seq = 0
+            self._bg_active = False
+            self._bg_cached_uri = ""
+            self._bg_last = {}
+            self._bg_seq = 0
+            self._bg_ready = asyncio.Event()
             self.last_activity = time.time()
             self.phase = "live"
             self._dan_buf.clear()       # 新一场, 丢弃上一场的残留弹幕
@@ -407,10 +465,66 @@ class Engine:
                 self._dan_wd_task = asyncio.create_task(self._dan_watchdog_loop())
             self._choreo_task = asyncio.create_task(self._choreo_loop())    # 固定编排(2026-11-01)
             self._audio_guard_task = asyncio.create_task(self._audio_guard_loop())
-            # --- 开场白 ---
-            greeting = ((conf.get("session") or {}).get("greeting") or "").strip()
-            if greeting:
-                self._speak_task = asyncio.create_task(self._safe_say_text(greeting))
+            # --- S3 固定直播背景：等渲染就绪后再挂，专场等 _bg_ready ---
+            bg_cfg = conf.get("background") or {}
+            if bg_cfg.get("enabled", True) and bg_cfg.get("apply_on_start", True):
+                async def _kick_bg() -> None:
+                    await asyncio.sleep(1.5)
+                    if not self._ws_ok():
+                        self._bg_ready.set()
+                        return
+                    try:
+                        await self.apply_session_background(
+                            reason="start", force=True, settle_s=3.5)
+                    except Exception as e:  # noqa: BLE001
+                        print(f"[bg] start apply failed: {e}", flush=True)
+                        self.tr_add("sys", f"🖼 背景挂载失败: {type(e).__name__}: {str(e)[:80]}")
+                    finally:
+                        self._bg_ready.set()
+                asyncio.create_task(_kick_bg())
+            else:
+                self._bg_ready.set()
+            # --- 带货主播动作：开播自动开编排(type9)；S3 另有 idle_motion ---
+            try:
+                ch = self._choreo_load()
+                if ch.get("enabled", True) and (ch.get("groups") or []):
+                    self._choreo_enabled = True
+                    self._choreo_runs = 0
+                    print("[choreo] 开播自动启动编排(带货主播动作)", flush=True)
+                    self.tr_add("sys", "💃 主播动作编排已开")
+            except Exception as e:  # noqa: BLE001
+                print(f"[choreo] auto start skip: {e}", flush=True)
+            # --- 开场：带货目录开了 auto_start 则直接进专场（不再等手动点「开始自动带货」）---
+            commerce = getattr(self, "commerce", None)
+            auto_commerce = False
+            if commerce is not None:
+                try:
+                    from .commerce_show import load_catalog as _load_commerce_cat
+                    auto_commerce = bool((_load_commerce_cat() or {}).get("auto_start", True))
+                except Exception:  # noqa: BLE001
+                    auto_commerce = True
+            if auto_commerce and commerce is not None:
+                async def _auto_commerce_kick() -> None:
+                    # 等固定背景挂稳再开串讲，避免一切人就把景冲掉且来不及首挂
+                    try:
+                        await asyncio.wait_for(self._bg_ready.wait(), timeout=18.0)
+                    except asyncio.TimeoutError:
+                        print("[commerce] 等背景超时，仍开专场", flush=True)
+                    await asyncio.sleep(1.2)
+                    if not self._ws_ok():
+                        return
+                    if getattr(commerce, "active", lambda: False)():
+                        return
+                    try:
+                        await commerce.start()
+                    except Exception as e:  # noqa: BLE001
+                        self.tr_add("sys", f"🛍 自动带货启动失败: {type(e).__name__}: {str(e)[:100]}")
+                        print(f"[commerce] auto start failed: {e}", flush=True)
+                asyncio.create_task(_auto_commerce_kick())
+            else:
+                greeting = ((conf.get("session") or {}).get("greeting") or "").strip()
+                if greeting:
+                    self._speak_task = asyncio.create_task(self._safe_say_text(greeting))
             return {"live_id": self.live_id, "model": self.model, "mode": self.mode,
                     "rtc": self.rtc}
         except Exception as e:  # noqa: BLE001
@@ -566,23 +680,69 @@ class Engine:
                         continue
                     await self.finalize("ws_closed")
                 return
-            # 参考图回执(2026-10-17 实锤): type=12 prompt_operation_ack {success:true/false}
-            # 交接笔记说"成功无回执", 但实测**有** —— 用它确认换装/商品/背景到底成没成。
+            # type=12: 仅接收回执。最终画面以 type=104 为准(官方文档)。
             if t == signaling.TYPE_PROMPT_OPERATION_ACK:
                 ack = ((ev.get("payload") or {}).get("prompt_operation_ack") or {})
                 ok = bool(ack.get("success"))
-                self._prompt_ack = {"success": ok, "at": time.time(), "raw": json_trunc(ev, 300)}
+                self._prompt_ack = {
+                    "success": ok, "at": time.time(),
+                    "seq_id": ev.get("seq_id"),
+                    "raw": json_trunc(ev, 300),
+                }
                 if not ok:
-                    # 失败就撤销"已挂载"记录 —— 否则下一轮会白白先 remove + 等 16 秒
                     self._prompt_mounted = []
-                print(f"[prompt] {'✅' if ok else '❌'} 服务端回执 success={ok}"
-                      f"{'' if ok else ' ← 地址/顺序/图片内容有问题(详见 server raw)'}", flush=True)
-                self.tr_add("sys", f"🖼 参考图{'已生效 ✅' if ok else '失败 ❌'}(服务端回执)")
+                print(f"[prompt] type12 接收回执 success={ok} seq={ev.get('seq_id')}", flush=True)
+                self.tr_add("sys", f"🖼 参考图接收{'OK' if ok else '失败'}(type12)")
                 continue
             if t == signaling.TYPE_PROMPT_OPERATION_ERR:
                 self._prompt_ack = {"success": False, "at": time.time(), "err": json_trunc(ev, 200)}
+                self._prompt_result = {"success": False, "at": time.time(), "source": "type14",
+                                       "raw": json_trunc(ev, 200)}
                 print(f"[prompt] ❌ 服务端报错(type14): {json_trunc(ev, 200)}", flush=True)
-                self.tr_add("sys", "🖼 参考图报错(type=14)：多半是顺序问题（先 remove 再等 15~20s）")
+                self.tr_add("sys", "🖼 参考图报错(type=14)")
+                continue
+            # type=104: 指令最终执行结果(prompt_operation / baseline_reset / switch_avatar)
+            if t == getattr(signaling, "TYPE_CMD_RESULT", 104):
+                msg = ((ev.get("payload") or {}).get("msg") or {})
+                src = str(msg.get("source") or "")
+                status = str(msg.get("status") or "")
+                if src == "prompt_operation":
+                    ok = bool(msg.get("success"))
+                    self._prompt_result = {
+                        "success": ok, "at": time.time(),
+                        "seq_id": ev.get("seq_id"),
+                        "code": msg.get("code") or "",
+                        "message": msg.get("message") or "",
+                        "raw": json_trunc(ev, 300),
+                    }
+                    if not ok:
+                        self._prompt_mounted = []
+                    print(f"[prompt] type104 最终结果 success={ok} seq={ev.get('seq_id')}"
+                          f" {msg.get('code') or ''}", flush=True)
+                    self.tr_add("sys", f"🖼 参考图换装最终{'成功 ✅' if ok else '失败 ❌'}(type104)")
+                elif src == "switch_avatar":
+                    # 进度帧 preparing/running 不带 success；写入状态供等待循环判断
+                    if status and status not in ("", "finished"):
+                        self._avatar_switch = {
+                            "success": None, "at": time.time(),
+                            "seq_id": ev.get("seq_id"), "status": status,
+                        }
+                        print(f"[avatar] type104 switch_avatar {status} seq={ev.get('seq_id')}",
+                              flush=True)
+                        continue
+                    ok = bool(msg.get("success"))
+                    self._avatar_switch = {
+                        "success": ok, "at": time.time(),
+                        "seq_id": ev.get("seq_id"),
+                        "status": status or "finished",
+                        "code": msg.get("code") or "",
+                        "message": msg.get("message") or "",
+                        "raw": json_trunc(ev, 300),
+                    }
+                    print(f"[avatar] type104 切形象 success={ok} seq={ev.get('seq_id')}", flush=True)
+                    self.tr_add("sys", f"🖼 形象切换{'成功 ✅' if ok else '失败 ❌'}(type104)")
+                else:
+                    self.tr_add("srv", json_trunc(ev))
                 continue
             # 其他未知信号: 记录到字幕流(srv), 组件版协议里理论上只有 2/6
             self.tr_add("srv", json_trunc(ev))
@@ -651,6 +811,14 @@ class Engine:
         phase_before = self.phase
         self.phase = "idle"
         print(f"[live] 会话结束({reason})", flush=True)
+        # 挂断时顺手停带货专场，避免后台任务空转
+        commerce = getattr(self, "commerce", None)
+        if commerce is not None and getattr(commerce, "active", lambda: False)():
+            try:
+                await commerce.stop()
+            except Exception:  # noqa: BLE001
+                pass
+        setattr(self, "_tts_rate_override", None)
         self._dan_buf.clear()
         self._dan_vipq.clear()
         self._dan_song_note = False
@@ -691,6 +859,13 @@ class Engine:
             self.tr_add("sys", f"会话结束({reason})")
 
     async def stop(self, reason: str = "user_end") -> dict:
+        # creating 卡住(创建会话超时/代理挂起)时也要能复位, 否则舞台一直显示「连接中…」
+        if self.phase == "creating":
+            self.phase = "idle"
+            self.error = self.error or "已取消连接中的会话创建"
+            self.live_id = None
+            self.tr_add("sys", "已取消「连接中」状态，可重新开播")
+            return {"ok": True, "note": "已取消创建中的会话", "ended": self.ended}
         if not self.live_id or self.phase != "live":
             await self.finalize(reason)
             return {"ok": True, "note": "没有进行中的会话", "ended": self.ended}
@@ -956,6 +1131,16 @@ class Engine:
         user_text = user_text.strip()
         if not user_text:
             raise RuntimeError("content 为空")
+        # 带货专场互动期: 打字也走专场意图(再看/尺码/拒越界), 与弹幕同一套规则
+        commerce = getattr(self, "commerce", None)
+        if (commerce is not None
+                and getattr(commerce, "phase", "") == "interactive"
+                and getattr(commerce, "wants_danmaku", lambda: False)()):
+            self.last_activity = time.time()
+            self.tr_add("user", user_text)
+            return commerce.enqueue_danmaku(
+                user_text, "vip", answer_only=True, nick="场控", content=user_text, platform="stage",
+            )
         # 优先级(用户拍板): 歌曲 > **打字聊天** > 弹幕。
         # 这里不再无条件 barge_in(那会掐掉正在放的歌) —— 由 _speak_llm_task 里的
         # _own_audio(respect_song=True) 决定: 歌在播就排队等歌, 弹幕在播则抢占。
@@ -1500,14 +1685,18 @@ class Engine:
         print(f"[dmcmd] ⏹ 中断动作: 清掉 {n} 条排队", flush=True)
         return {"ok": True, "cleared": n}
 
-    async def prompt_op(self, images: list[dict] | None = None, op_type: str = "switch") -> dict:
+    async def prompt_op(self, images: list[dict] | None = None, op_type: str = "switch",
+                        *, holder: str = "", force: bool = False,
+                        cool_s: float | None = None) -> dict:
         """会话内切换/清除参考图(type11) —— 换装 / 拿起指定商品 / 换背景。
 
         ⚠️ 三条实测铁律(交接笔记 2026-10-17):
           ① 成功**没有回执**(数秒内画面自己变), 失败才回 type=14; 服务端**不去重** → 别重发;
           ② 上一张还挂着时新的 garment/background **经常静默不生效** → 调用方应先 remove 再等 15~20s;
           ③ 参考图必须能被平台取到(ssupload 短链 / data:base64 / 公网 http), 127.0.0.1 会 500。
-        失败只记日志 + 抛 RuntimeError 给端点(端点转 502), 不阻断直播主流程。"""
+
+        holder/force: 带货专场占用换装权时, 拒绝其它来源抢跑(否则冷却期内手点会静默失败且 UI 误报已生效)。
+        """
         if not self._ws_ok():
             raise RuntimeError("没有进行中的会话")
         op = (op_type or "switch").strip().lower()
@@ -1518,26 +1707,364 @@ class Engine:
             raise RuntimeError("switch 至少需要 1 张参考图")
         if op == "switch" and len(imgs) > 3:
             raise RuntimeError("单次最多 3 张参考图")
-        try:
-            await self.sig.prompt_operation(imgs, op)
-        except Exception as e:  # noqa: BLE001
-            self._log_exc("参考图操作", e)
-            raise RuntimeError(f"参考图信令发送失败: {type(e).__name__}: {str(e)[:120]}") from e
-        self.last_activity = time.time()      # 免得闲置看门狗把你刚挂的参考图一起掐掉
-        if op == "switch":
-            self._prompt_mounted = [str(x.get("image_id") or "") for x in imgs]
-        else:
+
+        who = (holder or "manual").strip() or "manual"
+        async with self._prompt_lock:
+            cur = (self._prompt_holder or "").strip()
+            if cur and cur != who and not force:
+                raise RuntimeError(f"换装忙：{cur} 占用中，请稍后再试")
+            # 卸装后冷却期内，任何人（含 force）都必须等满再 switch —— 抢跑会「回执成功但画面不变」
+            now = time.time()
+            cool_left = float(self._prompt_cool_until or 0) - now
+            if op == "switch" and cool_left > 0.2:
+                print(f"[prompt] 冷却剩余 {cool_left:.1f}s · holder={who} 等满再 switch", flush=True)
+                await asyncio.sleep(cool_left)
+
+            try:
+                seq = await self.sig.prompt_operation(imgs, op)
+            except Exception as e:  # noqa: BLE001
+                self._log_exc("参考图操作", e)
+                raise RuntimeError(f"参考图信令发送失败: {type(e).__name__}: {str(e)[:120]}") from e
+            self._prompt_last_seq = int(seq or 0)
+            self.last_activity = time.time()
+            if op == "switch":
+                self._prompt_mounted = [str(x.get("image_id") or "") for x in imgs]
+                self._prompt_cool_until = 0.0
+            else:
+                self._prompt_mounted = []
+                if cool_s is None:
+                    wait = 16.0
+                else:
+                    wait = max(0.0, float(cool_s))
+                self._prompt_cool_until = time.time() + wait
+            self._prompt_last = {"op": op, "images": imgs, "at": time.time(),
+                                 "holder": who, "seq_id": self._prompt_last_seq}
+            self._prompt_holder = who
+            desc = " / ".join(f"{x.get('image_id')}({x.get('kind') or 'auto'})" for x in imgs) or "清除"
+            print(f"[prompt] 参考图 {op}: {desc} · holder={who} seq={self._prompt_last_seq}", flush=True)
+            self.tr_add("sys", f"🖼 参考图 {op}: {desc}")
+            return {"ok": True, "op_type": op, "images": imgs, "holder": who,
+                    "seq_id": self._prompt_last_seq}
+
+    async def prompt_wait_final(self, since: float, *, seq_id: int = 0,
+                                timeout: float = 25.0) -> dict:
+        """等 type=104 最终结果；超时返回 pending(不视为硬失败)。"""
+        deadline = time.time() + max(3.0, float(timeout))
+        while time.time() < deadline:
+            res = dict(self._prompt_result or {})
+            at = float(res.get("at") or 0)
+            if at >= since - 0.2:
+                if not seq_id or int(res.get("seq_id") or 0) in (0, int(seq_id)):
+                    return res
+            await asyncio.sleep(0.25)
+        return {"success": None, "pending": True, "at": time.time()}
+
+    async def prompt_replace(self, images: list[dict], *, holder: str = "manual",
+                             cool_s: float = 16.0, settle_s: float = 8.0) -> dict:
+        """原子换装：清空旧参考 → 等满冷却 → 挂新素材(kind=garment) → 等 type104。"""
+        if not images:
+            raise RuntimeError("换装至少需要 1 张新素材")
+        who = (holder or "manual").strip() or "manual"
+        cool = max(12.0, min(20.0, float(cool_s)))
+        # 官方示例显式 garment，避免自动识别成 object/background
+        imgs = []
+        for raw in list(images)[:1]:
+            it = dict(raw)
+            it["kind"] = "garment"
+            ut = (it.get("user_text") or "").strip()
+            if not ut:
+                it["user_text"] = "给数字人换上参考图里的整套衣服"
+            imgs.append(it)
+        async with self._dress_lock:
+            self._prompt_holder = who
+            # 1) 仅当已挂参考图时才 remove，避免空 remove 扰乱基线
+            if self._prompt_mounted:
+                await self.prompt_op([], "remove", holder=who, force=True, cool_s=cool)
+                left = float(self._prompt_cool_until or 0) - time.time()
+                if left > 0:
+                    print(f"[prompt] 原子换装冷却 {left:.1f}s · {who}", flush=True)
+                    await asyncio.sleep(left)
+            else:
+                # 首换也给短缓冲，让渲染吃下上一状态
+                await asyncio.sleep(1.0)
+            # 2) switch + 等最终 104
+            t0 = time.time()
+            out = await self.prompt_op(imgs, "switch", holder=who, force=True)
+            seq = int(out.get("seq_id") or self._prompt_last_seq or 0)
+            final = await self.prompt_wait_final(t0, seq_id=seq, timeout=22.0)
+            await asyncio.sleep(max(4.0, float(settle_s)))
+            out["final"] = final
+            out["final_ok"] = bool(final.get("success")) if final.get("success") is not None else True
+            return out
+
+    async def switch_outfit_avatar(self, *, avatar_id: str = "", image_uri: str = "",
+                                   holder: str = "manual", settle_s: float = 5.0) -> dict:
+        """小白稳换装：直播中 switch_avatar。专场/手点都可切，连续切换留间隔。"""
+        if not self._ws_ok():
+            raise RuntimeError("没有进行中的会话")
+        who = (holder or "manual").strip() or "manual"
+        aid = str(avatar_id or "").strip()
+        uri = str(image_uri or "").strip()
+        if not aid and not uri:
+            raise RuntimeError("需要 avatar_id 或 image_uri")
+        async with self._dress_lock:
+            # 专场进行中也允许手点换套（否则「再换一套」会一直失败）
+            self._prompt_holder = who
+            gap = float(self._avatar_switch_cool_until or 0) - time.time()
+            if gap > 0.2:
+                print(f"[avatar] 连续切换间隔 {gap:.1f}s", flush=True)
+                await asyncio.sleep(gap)
+            self._avatar_switch = {}
+            t0 = time.time()
+            try:
+                # 优先 avatar_id；同时有 image_uri 时仍用 avatar_id（平台更稳）
+                seq = await self.sig.switch_avatar(
+                    avatar_id=aid, image_uri=("" if aid else uri),
+                    switch_on_ready=True)
+            except Exception as e:  # noqa: BLE001
+                self._log_exc("切换形象", e)
+                raise RuntimeError(f"切换形象失败: {type(e).__name__}: {str(e)[:120]}") from e
+            self._prompt_last_seq = int(seq or 0)
+            deadline = time.time() + 50.0
+            final = {"success": None, "pending": True}
+            while time.time() < deadline:
+                res = dict(self._avatar_switch or {})
+                at = float(res.get("at") or 0)
+                if at < t0 - 0.2:
+                    await asyncio.sleep(0.25)
+                    continue
+                if int(res.get("seq_id") or 0) not in (0, int(seq or 0)):
+                    await asyncio.sleep(0.25)
+                    continue
+                st = str(res.get("status") or "")
+                # 只要 finished / 带 success 的最终帧
+                if st in ("", "finished") or res.get("success") is not None:
+                    final = res
+                    break
+                await asyncio.sleep(0.25)
+            await asyncio.sleep(max(3.0, float(settle_s)))
             self._prompt_mounted = []
-        self._prompt_last = {"op": op, "images": imgs, "at": time.time()}
-        desc = " / ".join(f"{x.get('image_id')}({x.get('kind') or 'auto'})" for x in imgs) or "清除"
-        print(f"[prompt] 参考图 {op}: {desc}", flush=True)
-        self.tr_add("sys", f"🖼 参考图 {op}: {desc}")
-        return {"ok": True, "op_type": op, "images": imgs}
+            self._bg_active = False
+            self._avatar_switch_cool_until = time.time() + 8.0
+            ok = bool(final.get("success")) if final.get("success") is not None else True
+            print(f"[avatar] switch_outfit ok={ok} id={aid or uri[:40]} holder={who} seq={seq}",
+                  flush=True)
+            self.tr_add("sys", f"🖼 已切到试穿形象 {aid or 'image'}")
+            # 切整形象后：先让新形象稳住，再按官方 R2V 重挂背景（可延迟补挂一次）
+            bg_cfg = appconf.load().get("background") or {}
+            if ok and bg_cfg.get("enabled", True) and bg_cfg.get("reapply_after_avatar_switch", True):
+                await asyncio.sleep(2.8)
+                try:
+                    await self.apply_session_background(
+                        reason="after_avatar", force=True, settle_s=2.5)
+                except Exception as e:  # noqa: BLE001
+                    print(f"[bg] after avatar: {e}", flush=True)
+                asyncio.create_task(self._bg_reapply_later(reason="after_avatar_retry", delay_s=7.0))
+            return {"ok": ok, "mode": "switch_avatar", "avatar_id": aid,
+                    "seq_id": seq, "final": final, "final_ok": ok, "holder": who}
+
+    def _idle_motion_body(self, conf: dict | None = None) -> dict | None:
+        """S3 创建会话 idle_motion；官方：静默期自动小动作，播报中不插。"""
+        conf = conf or appconf.load()
+        raw = conf.get("idle_motion")
+        if raw is False:
+            return None
+        if not isinstance(raw, dict):
+            raw = {}
+        if raw.get("enabled") is False:
+            return {"enabled": False}
+        motions = []
+        for m in (raw.get("motions") or []):
+            if isinstance(m, str):
+                t = m.strip()
+                if t:
+                    motions.append({"content": t[:200], "weight": 1.0})
+            elif isinstance(m, dict):
+                t = str(m.get("content") or "").strip()
+                if not t:
+                    continue
+                item = {"content": t[:200]}
+                if m.get("name"):
+                    item["name"] = str(m.get("name"))[:200]
+                try:
+                    w = float(m.get("weight", 1))
+                    item["weight"] = max(0.1, min(10.0, w))
+                except Exception:  # noqa: BLE001
+                    item["weight"] = 1.0
+                motions.append(item)
+        if not motions:
+            # 带货默认动作池（自然语言 type 语义，交给平台 idle）
+            motions = [
+                {"content": "面对镜头轻轻点头微笑", "name": "点头", "weight": 1.2},
+                {"content": "自然歪头看向镜头", "name": "歪头", "weight": 1.0},
+                {"content": "双手在身侧轻轻比划一下衣服版型", "name": "比划", "weight": 1.1},
+                {"content": "侧身半步展示全身造型再回正", "name": "侧身", "weight": 1.0},
+                {"content": "对镜头轻轻挥手打个招呼", "name": "挥手", "weight": 0.9},
+                {"content": "抬手整理一下袖口或衣领", "name": "整理", "weight": 1.0},
+                {"content": "身体微微前倾像在看弹幕", "name": "看弹幕", "weight": 1.0},
+            ]
+        src = str(raw.get("source") or "mixed").strip().lower()
+        if src not in ("default", "custom", "mixed"):
+            src = "mixed"
+        try:
+            interval = int(raw.get("motion_interval")
+                           or ((raw.get("scheduling") or {}).get("motion_interval")) or 8)
+        except Exception:  # noqa: BLE001
+            interval = 8
+        try:
+            rest = int(raw.get("rest_after_motion")
+                       or ((raw.get("scheduling") or {}).get("rest_after_motion")) or 3)
+        except Exception:  # noqa: BLE001
+            rest = 3
+        interval = max(5, min(60, interval))
+        rest = max(1, min(60, rest))
+        return {
+            "enabled": True,
+            "source": src,
+            "recommend": str(raw.get("recommend") or "random"),
+            "motions": motions[:50],
+            "scheduling": {"motion_interval": interval, "rest_after_motion": rest},
+        }
+
+    async def _bg_reapply_later(self, *, reason: str, delay_s: float = 6.0) -> None:
+        try:
+            await asyncio.sleep(max(2.0, float(delay_s)))
+            if not self._ws_ok():
+                return
+            cfg = appconf.load().get("background") or {}
+            if not cfg.get("enabled", True):
+                return
+            await self.apply_session_background(reason=reason, force=True, settle_s=2.0)
+        except Exception as e:  # noqa: BLE001
+            print(f"[bg] delayed reapply: {e}", flush=True)
+
+    async def clear_session_background(self, *, reason: str = "off") -> dict:
+        """关闭固定背景：卸掉当前参考图挂载（直播中立刻生效）。"""
+        self._bg_active = False
+        if not self._ws_ok():
+            return {"ok": True, "cleared": False, "skipped": "not_live", "reason": reason}
+        try:
+            # 只清我们挂过的景；若还有其它参考图一并 remove 以免灰棚残留指令
+            mounted = list(self._prompt_mounted or [])
+            has_bg = any(str(x).startswith("live-bg") for x in mounted)
+            if has_bg or self._bg_last:
+                out = await self.prompt_op([], "remove", holder="system-bg", force=True, cool_s=0)
+            else:
+                out = {"ok": True, "op_type": "remove", "skipped": "none"}
+            self._bg_active = False
+            self._bg_last = {"ok": True, "at": time.time(), "reason": reason, "cleared": True}
+            print(f"[bg] cleared reason={reason}", flush=True)
+            self.tr_add("sys", "🖼 已关闭固定直播背景")
+            out.update({"ok": True, "cleared": True, "reason": reason})
+            return out
+        except Exception as e:  # noqa: BLE001
+            print(f"[bg] clear failed: {e}", flush=True)
+            return {"ok": False, "cleared": False, "error": str(e)[:120], "reason": reason}
+
+    async def apply_session_background(self, *, reason: str = "", force: bool = False,
+                                       settle_s: float = 2.0) -> dict:
+        """S3 固定直播背景：普通直播与带货共用。kind=background。"""
+        cfg = dict(appconf.load().get("background") or {})
+        if not cfg.get("enabled", True):
+            return {"ok": False, "skipped": "disabled"}
+        if not self._ws_ok():
+            return {"ok": False, "skipped": "not_live"}
+        model = (self.model or appconf.load().get("model") or "").strip()
+        if not model.startswith("vidu-s3"):
+            msg = "固定背景需 S3 模型，当前已跳过"
+            if reason == "start":
+                self.tr_add("sys", f"⚠ {msg}")
+            return {"ok": False, "skipped": "not_s3", "message": msg}
+        # 已挂其它参考图(换装/商品)时不要单独切背景，否则会顶掉
+        others = [x for x in (self._prompt_mounted or [])
+                  if x and not str(x).startswith("live-bg")]
+        if others and reason not in ("start", "after_avatar", "after_avatar_retry", "manual", "upload"):
+            return {"ok": False, "skipped": "other_refs", "mounted": others}
+        if self._bg_active and not force:
+            return {"ok": True, "skipped": "already", "active": True}
+
+        uri = (self._bg_cached_uri or "").strip()
+        src = "cache"
+        if not uri:
+            uri, src = await self._resolve_background_uri(cfg)
+            self._bg_cached_uri = uri
+        ut = (cfg.get("user_text") or "").strip() or (
+            "把背景换成参考图里的固定直播棚景，人物主体保持不变，不要改变服装与比例。"
+        )
+        self._bg_seq = int(self._bg_seq or 0) + 1
+        item = {
+            "image_uri": uri,
+            "image_id": f"live-bg-{self._bg_seq}",
+            "kind": "background",
+            "user_text": ut[:200],
+        }
+        t0 = time.time()
+        out = await self.prompt_op([item], "switch", holder="system-bg", force=True)
+        seq = int(out.get("seq_id") or 0)
+        final = await self.prompt_wait_final(t0, seq_id=seq, timeout=20.0)
+        ok = bool(final.get("success")) if final.get("success") is not None else True
+        if settle_s > 0:
+            await asyncio.sleep(max(0.5, float(settle_s)))
+        self._bg_active = ok
+        self._bg_last = {
+            "ok": ok, "at": time.time(), "reason": reason, "src": src,
+            "ref_name": (cfg.get("ref_name") or ""), "seq_id": seq, "final": final,
+            "image_id": item["image_id"],
+        }
+        print(f"[bg] apply reason={reason} ok={ok} src={src} seq={seq} id={item['image_id']}",
+              flush=True)
+        self.tr_add("sys", f"🖼 直播背景已固定（{reason or 'manual'}）" if ok
+                    else f"🖼 直播背景未确认（{reason or 'manual'}）")
+        out.update({"ok": ok, "final_ok": ok, "reason": reason, "background": True})
+        return out
+
+    async def _resolve_background_uri(self, cfg: dict | None = None) -> tuple[str, str]:
+        """配置里的背景 → 平台可取的 uri。返回 (uri, source)。"""
+        import mimetypes
+        cfg = cfg or (appconf.load().get("background") or {})
+        raw = (cfg.get("image_uri") or "").strip().strip('"').strip("'")
+        if raw.startswith(("ssupload:", "http://", "https://")):
+            return raw, "uri"
+        if raw.startswith("data:"):
+            m = re.match(r"^data:(image/[\w.+-]+)?;base64,(.*)$", raw, re.S | re.I)
+            if not m:
+                raise RuntimeError("背景 data URL 无效")
+            ctype = (m.group(1) or "image/jpeg").lower()
+            data = base64.b64decode(m.group(2), validate=False)
+            return await vu.upload_bytes(data, ctype), "data"
+        name = pathlib.Path((cfg.get("ref_name") or "live-studio-bg.jpg").strip()).name
+        if not name:
+            raise RuntimeError("未配置背景图")
+        root = pathlib.Path(__file__).resolve().parent.parent
+        for base in (root / "refs", root / "assets", root / "assets" / "commerce"):
+            p = base / name
+            if p.is_file():
+                ctype = mimetypes.guess_type(str(p))[0] or "image/jpeg"
+                return await vu.upload_bytes(p.read_bytes(), ctype), f"file:{name}"
+        raise RuntimeError(f"找不到背景图 {name}（请放 refs/ 或设置里上传）")
+
+    def prompt_release(self, holder: str = "") -> None:
+        """专场结束时释放换装占用。"""
+        who = (holder or "").strip()
+        if not who or self._prompt_holder == who:
+            self._prompt_holder = ""
 
     def prompt_state(self) -> dict:
         """给页面/巡检看当前参考图状态(switch 后记住 image_id, remove 后清空)。"""
+        cool = max(0.0, float(self._prompt_cool_until or 0) - time.time())
+        cfg = appconf.load().get("background") or {}
         return {"mounted": list(self._prompt_mounted), "last": self._prompt_last or None,
-                "ack": self._prompt_ack or None}
+                "ack": self._prompt_ack or None, "result": self._prompt_result or None,
+                "holder": self._prompt_holder or "",
+                "cool_left": round(cool, 1),
+                "dress_busy": bool(getattr(self, "_dress_lock", None)
+                                   and self._dress_lock.locked()),
+                "background": {
+                    "enabled": bool(cfg.get("enabled", True)),
+                    "active": bool(self._bg_active),
+                    "ref_name": (cfg.get("ref_name") or ""),
+                    "last": self._bg_last or None,
+                }}
 
     def _merge_chars(self) -> tuple[int, int]:
         """短句合并阈值 (merge_min, first_min)；配置热改即生效（tts.merge_*）。"""
@@ -2088,6 +2615,13 @@ class Engine:
                 return {"ok": True, "queued": False, "reason": "filtered"}
         if not self._ws_ok():
             return {"ok": False, "queued": False, "reason": "idle"}
+        # 带货专场接管弹幕(串讲攒着 / 互动期解析意图)
+        commerce = getattr(self, "commerce", None)
+        if commerce is not None and getattr(commerce, "wants_danmaku", lambda: False)():
+            return commerce.enqueue_danmaku(
+                text, priority,
+                answer_only=answer_only, nick=nick, content=content, platform=platform,
+            )
         item = {"text": text[:120], "answer_only": bool(answer_only),
                 "nick": (nick or "")[:40], "content": (content or "")[:200],
                 "platform": (platform or "")[:20]}
@@ -2468,6 +3002,10 @@ class Engine:
                 if self._dan_buf or self._dan_vipq or self._gift_buf:
                     continue
                 if self._gift_task and not self._gift_task.done():
+                    continue
+                # 带货专场进行中：不插空闲闲聊，避免打断串讲/互动
+                commerce = getattr(self, "commerce", None)
+                if commerce is not None and getattr(commerce, "active", lambda: False)():
                     continue
                 quiet = time.time() - max(self.last_activity, self.started_at)
                 if quiet < gap:

@@ -4,10 +4,28 @@
     "api_key": "vda_<在这里填你的Vidu密钥>",
     "api_keys": []
   },
+  "model": "vidu-s3",
   "_形象说明": "avatar_id 与 image_uri 二选一, 引擎里 image_uri 优先。avatar_id 要自己传图创建(舞台页 ⚙ 设置 → 资产库), 平台没有公共默认形象; image_uri 可填公网图片地址或 ssupload 短链",
   "avatar": {
     "avatar_id": "",
     "image_uri": ""
+  },
+  "_背景说明": "S3 开播后自动挂 kind=background 固定棚景；普通直播与带货共用。切形象后会延迟重挂。",
+  "background": {
+    "enabled": true,
+    "ref_name": "img_v3_0218c_170f66c1-6a0f-4d78-b4c2-69ed4273a3ix.jpg",
+    "image_uri": "",
+    "user_text": "把背景换成参考图里的固定直播棚景，人物主体保持不变，不要改变服装与比例。",
+    "apply_on_start": true,
+    "reapply_after_avatar_switch": true
+  },
+  "_动作说明": "S3 动作库已下线；用 idle_motion(创建时) + type9 编排/带货手势。",
+  "idle_motion": {
+    "enabled": true,
+    "source": "mixed",
+    "recommend": "random",
+    "motion_interval": 8,
+    "rest_after_motion": 3
   },
   "rtc": {
     "mode": "managed",
@@ -139,5 +157,8 @@
     "diamond_to_yinlang": 1.0,
     "diamond_to_token": 10.0,
     "credits_poll_s": 30
+  },
+  "stage": {
+    "cap_overlay": false
   }
 }

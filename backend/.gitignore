@@ -10,6 +10,7 @@ key.txt
 
 # ── 运行时状态(每场直播都变) ────────────────────────────
 logs/
+run/
 lyrics-cache/
 *.log
 tools/dm-stats.json

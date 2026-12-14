@@ -5,7 +5,8 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>小鱼 · 直播台</title>
 <script>
-/* 控制台登录门禁：同源 localStorage + Authorization，不把 token 放 URL */
+/* 控制台登录门禁：同源 localStorage + Authorization，不把 token 放 URL
+   直连直播桥 :8795 且控制台 :8080 未开时，不强制跳转（否则 ERR_CONNECTION_REFUSED）。 */
 (function () {
   var TOKEN_KEY = "xiaoyu.console.token";
   var CONSOLE = (function () {
@@ -30,20 +31,30 @@
   } catch (e) {}
   var token = "";
   try { token = localStorage.getItem(TOKEN_KEY) || ""; } catch (e) {}
+  var onBridge = (location.port === "8795");
   if (!token) {
+    // DEV 直连桥：控制台没起就留在本页，不要跳死 8080
+    if (onBridge) {
+      window.__XY_CONSOLE__ = { base: location.origin, token: "", dev: true };
+      return;
+    }
     location.replace(CONSOLE.replace(/\/$/, "") + "/?next=" + encodeURIComponent(location.pathname || "/stage"));
     return;
   }
-  window.__XY_CONSOLE__ = { base: CONSOLE, token: token };
-  fetch(CONSOLE.replace(/\/$/, "") + "/api/auth/me", { headers: { Authorization: "Bearer " + token } })
+  window.__XY_CONSOLE__ = { base: onBridge ? location.origin : CONSOLE, token: token };
+  var authBase = onBridge ? CONSOLE : CONSOLE;
+  fetch(authBase.replace(/\/$/, "") + "/api/auth/me", { headers: { Authorization: "Bearer " + token } })
     .then(function (r) {
       if (r.status === 401) {
         try { localStorage.removeItem(TOKEN_KEY); } catch (e) {}
+        // 直连桥时控制台不可达也不要踢回 8080
+        if (onBridge) return null;
         location.replace(CONSOLE.replace(/\/$/, "") + "/");
         return null;
       }
       return r.ok ? r.json() : null;
     })
+    .catch(function () { return null; })
     .then(function (d) {
       if (!d || !d.user) return;
       window.__XY_CONSOLE__.user = d.user;
@@ -152,6 +163,8 @@ button.ghost{background:transparent; border-color:transparent; box-shadow:none}
   background:var(--panel2); border:1px solid var(--line); border-left:0; border-radius:0 14px 14px 0;
   position:relative; overflow:hidden}
 #videoWrap video{width:100%; height:100%; object-fit:contain; background:transparent}
+/* 换装过渡：已关闭（压暗/阴影会影响画面稳定，切形象时不再加遮罩） */
+#dressFx{display:none !important}
 /* 未连线底图: 上一次连线数字人的原始图(纯显示层, 不参与任何连线逻辑; 连线即隐藏) */
 #avatarStill{position:absolute; inset:0; width:100%; height:100%; object-fit:contain;
   background:transparent; user-select:none; pointer-events:none}
@@ -442,17 +455,55 @@ button.ghost.mini{padding:1px 6px; font-size:11px; margin-left:8px}
 #rndEvery,#rndBias{background:rgba(255,255,255,.04); border:1px solid var(--line); color:var(--txt);
   border-radius:8px; padding:2px 4px; font-size:12px; font-weight:400}
 #rndBadge{cursor:pointer; border-color:#DFBE96 !important; color:#DFBE96}
-/* ── 参考图面板(换装 / 拿起商品 / 换背景 · type11): 同歌单/快捷指令, 右侧滑入只盖字幕区 ── */
+/* ── 参考图 / 带货目录面板：右侧滑入，分区清晰（目录可配置，无需改代码） ── */
 #refs{position:absolute; inset:0; width:auto; background:var(--panel);
   border-left:1px solid var(--line); z-index:60; display:flex; flex-direction:column;
   transform:translateX(103%); transition:transform .25s ease; will-change:transform}
 #refs.open{transform:translateX(0); box-shadow:-10px 0 30px rgba(0,0,0,.4)}
 #refs .shead{display:flex; justify-content:space-between; align-items:center; padding:10px 14px;
-  border-bottom:1px solid var(--line); font-weight:600}
+  border-bottom:1px solid var(--line); font-weight:600; flex-shrink:0}
 #refs .sbar{display:flex; gap:6px; align-items:center; padding:8px 14px; border-bottom:1px solid var(--line); flex-wrap:wrap}
 #refs .sbar input[type=text]{flex:1; min-width:110px}
 #refs .sbar button{padding:5px 10px; border-radius:9px; cursor:pointer}
-#refThumb{flex:1; min-height:0; overflow:auto; padding:10px 14px}
+#refsTabs{display:flex; gap:0; padding:0 10px; border-bottom:1px solid var(--line); flex-shrink:0}
+#refsTabs button{flex:1; background:transparent; border:0; border-bottom:2px solid transparent;
+  color:var(--dim); padding:10px 8px; font-size:13px; font-weight:600; cursor:pointer}
+#refsTabs button.on{color:#DFBE96; border-bottom-color:#DFBE96}
+#refsBody{flex:1; min-height:0; overflow:auto; padding:12px 14px 18px}
+.refsPane{display:none}
+.refsPane.on{display:block}
+.cmBlock{margin-bottom:14px; padding-bottom:12px; border-bottom:1px solid rgba(255,255,255,.06)}
+.cmBlock:last-child{border-bottom:0; margin-bottom:0}
+.cmLabel{display:block; font-size:11px; color:var(--dim); margin:0 0 6px; letter-spacing:.02em}
+.cmRow{display:flex; gap:8px; align-items:center; flex-wrap:wrap; margin-bottom:8px}
+.cmRow input[type=text], .cmRow input[type=number], .cmField,
+.cmBlock textarea{width:100%; background:rgba(255,255,255,.04); color:var(--txt);
+  border:1px solid var(--line); border-radius:8px; padding:8px 10px; font:12.5px/1.45 inherit}
+.cmBlock textarea{min-height:56px; resize:vertical}
+.cmHint{font-size:11px; color:var(--dim); line-height:1.45; margin-top:6px}
+#commerceGrid{display:flex; flex-direction:column; gap:10px}
+.commerceCard{border:1px solid var(--line); border-radius:12px; padding:10px;
+  background:rgba(255,255,255,.03); text-align:left; display:grid;
+  grid-template-columns:72px 1fr; gap:10px; align-items:start}
+.commerceCard.on{border-color:#DFBE96; box-shadow:0 0 0 1px rgba(223,190,150,.28)}
+.commerceCard .thumb{width:72px; aspect-ratio:3/4; object-fit:cover; border-radius:8px;
+  background:#0b1220; display:block; border:1px solid var(--line)}
+.commerceCard .meta{min-width:0}
+.commerceCard .cn{font-size:13px; font-weight:650; color:var(--txt)}
+.commerceCard .cs{margin-top:3px; font-size:11px; color:var(--dim); line-height:1.4;
+  display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; overflow:hidden}
+.commerceCard .tags{margin-top:6px; display:flex; gap:5px; flex-wrap:wrap}
+.commerceCard .tag{font-size:10px; padding:2px 6px; border-radius:999px;
+  border:1px solid var(--line); color:var(--dim)}
+.commerceCard .tag.ok{color:#9ad6a0; border-color:rgba(154,214,160,.35)}
+.commerceCard .tag.warn{color:#e8b86d; border-color:rgba(232,184,109,.35)}
+.commerceCard .acts{grid-column:1 / -1; display:flex; gap:6px; flex-wrap:wrap; margin-top:2px}
+.commerceCard .acts button{padding:5px 9px; font-size:11.5px; border-radius:8px}
+#cmEditor{display:none; margin-top:10px; padding:12px; border:1px solid rgba(223,190,150,.28);
+  border-radius:12px; background:rgba(20,18,16,.55)}
+#cmEditor.open{display:block}
+#cmEditor .edTitle{font-size:13px; font-weight:650; color:#DFBE96; margin-bottom:10px}
+#refThumb{margin-top:8px}
 #refThumb img{max-width:100%; border-radius:10px; border:1px solid var(--line); display:block}
 /* ── 口播工作台(2026-10-26): 右侧滑入面板 ── */
 #koubo{position:absolute; inset:0; width:auto; background:var(--panel);
@@ -1331,6 +1382,7 @@ button.icon-only{
       <span class="pill" id="voicePill" style="display:none"><i class="ph ph-microphone-stage"></i><span class="lab"></span></span>
       <span class="pill" id="rndBadge" style="display:none" title="拟人化随机表演运行中 · 点击停止"><i class="ph ph-dice-five"></i><span class="lab"></span></span>
       <span class="pill" id="acctPill" style="display:none;cursor:pointer" title="打开控制台购买套餐"><i class="ph ph-user-circle"></i><span class="lab"></span></span>
+      <span class="pill" id="buildPill" title="当前桥进程 · 单实例锁定"><i class="ph ph-cpu"></i><span class="lab">桥 …</span></span>
     </div>
     <span class="sp"></span>
     <div class="toggle-cluster">
@@ -1367,6 +1419,7 @@ button.icon-only{
 </div>
 <div id="lyricBox" style="display:none"></div>
   <div id="capOverlay" style="display:none"><div class="capInner"></div></div>
+  <div id="dressFx" aria-hidden="true"></div>
       <div id="mask">
         <div class="mask-ico"><i class="ph-fill ph-play"></i></div>
         <h2>开始直播</h2>
@@ -1398,7 +1451,8 @@ button.icon-only{
       <div class="dock-tools" role="toolbar" aria-label="快捷工具">
         <button class="ghost iconish" id="btnSongs" title="点播歌单"><i class="ph ph-music-notes"></i><span class="lab">点播</span></button>
         <button class="ghost iconish" id="btnCmds" title="快捷指令"><i class="ph ph-hand-pointing"></i><span class="lab">指令</span></button>
-        <button class="ghost iconish" id="btnRefs" title="参考图：换装 / 道具 / 背景"><i class="ph ph-image"></i><span class="lab">参考图</span></button>
+        <button class="ghost iconish" id="btnRefs" title="带货换装：四套服装快选 / 道具 / 背景"><i class="ph ph-t-shirt"></i><span class="lab">换装</span></button>
+        <button class="ghost iconish" id="btnCommerceShow" title="自动带货专场：串讲四套→换装→弹幕互动"><i class="ph ph-storefront"></i><span class="lab">带货专场</span></button>
         <button class="ghost iconish" id="btnKoubo" title="口播工作台"><i class="ph ph-article"></i><span class="lab">口播</span></button>
         <span class="tool-sep" aria-hidden="true"></span>
         <button class="ghost iconish" id="btnItt" title="打断当前播报"><i class="ph ph-speaker-x"></i><span class="lab">打断</span></button>
@@ -1527,6 +1581,7 @@ button.icon-only{
     <textarea id="kbText" placeholder="粘贴长文（会自动按标点切分，英文/数字/百分比/URL 不会被切断）"></textarea>
   </div>
   <div class="sbar">
+    <button class="ghost iconish" id="kbLoadCommerce" title="载入四套服装带货口播稿"><i class="ph ph-t-shirt"></i><span class="lab">载入带货稿</span></button>
     <label style="color:var(--dim);font-size:12px">每段字数
       <input id="kbMax" type="number" min="20" max="200" value="60" style="width:64px;background:rgba(255,255,255,.04);color:var(--txt);border:1px solid var(--line);border-radius:6px;padding:3px"></label>
     <button class="ghost iconish" id="kbSplit"><i class="ph ph-scissors"></i><span class="lab">切分</span></button>
@@ -1543,35 +1598,106 @@ button.icon-only{
 
 <div id="confirmBar" style="display:none"></div>
 
-<!-- 🖼 参考图面板(2026-10-17 接入 type=11 prompt_operation): 换装 / 拿起指定商品 / 换背景。
-     三条铁律: ①成功无回执(数秒内画面自己变) ②换装别传 kind、图里不能有人脸 ③切换前先还原并等 15~20s -->
+<!-- 带货目录（可上传素材/改文案） + 临时参考图。客户配置走面板，不必改代码。 -->
 <div id="refs">
-  <div class="shead"><span><i class="ph ph-image"></i> 参考图 <span style="color:var(--dim); font-weight:400">换装 · 拿起商品 · 换背景（会话内生效）</span></span>
+  <div class="shead"><span><i class="ph ph-t-shirt"></i> 带货与换装</span>
     <button class="ghost icon-only" id="btnRefsX" title="关闭"><i class="ph ph-x"></i></button></div>
-  <div class="sbar">
-    <input type="file" id="refFile" accept="image/*" style="display:none">
-    <button id="btnRefPick" class="iconish"><i class="ph ph-folder-open"></i><span class="lab">选参考图</span></button>
-    <span id="refName" style="color:var(--dim); font-size:12px; flex:1">未选择</span>
+  <div id="refsTabs">
+    <button type="button" class="on" data-pane="commerce" id="tabCommerce">带货目录</button>
+    <button type="button" data-pane="temp" id="tabTemp">临时参考图</button>
   </div>
-  <div class="sbar">
-    <input type="text" id="refUri" placeholder="或粘贴 ssupload:?id=… 短链 / https 图片地址">
+  <div id="refsBody">
+    <div class="refsPane on" id="paneCommerce">
+      <div class="cmBlock">
+        <div class="cmRow" style="margin-bottom:10px">
+          <button id="btnShowStart" class="primary iconish" title="开播后会自动开始；也可手动重开"><i class="ph ph-play"></i><span class="lab">开始自动带货</span></button>
+          <button id="btnShowStop" class="ghost iconish"><i class="ph ph-stop"></i><span class="lab">停止</span></button>
+          <span id="showState" style="color:var(--dim);font-size:12px;flex:1">未开始</span>
+        </div>
+        <label class="cmLabel">专场标题</label>
+        <input class="cmField" type="text" id="cmTitle" placeholder="例如：春季新款专场">
+        <div class="cmRow" style="margin-top:8px">
+          <label class="cmLabel" style="margin:0;min-width:4.5em">开播自动</label>
+          <span class="chk-row"><input type="checkbox" id="cmAutoStart"><label class="chk-lab" for="cmAutoStart">开播自动带货</label></span>
+          <label class="cmLabel" style="margin:0 0 0 8px;min-width:2.5em">语速</label>
+          <input type="text" id="cmRate" placeholder="+32%" style="width:72px;flex:0">
+        </div>
+        <label class="cmLabel" style="margin-top:8px">开场白</label>
+        <textarea id="cmOpening" placeholder="开播后第一句…"></textarea>
+        <label class="cmLabel" style="margin-top:8px">收尾白</label>
+        <textarea id="cmClosing" placeholder="四套讲完后的收尾…"></textarea>
+        <div class="cmRow" style="margin-top:8px">
+          <button id="btnCmSaveMeta" class="ghost iconish"><i class="ph ph-floppy-disk"></i><span class="lab">保存专场文案</span></button>
+          <button id="btnCmAdd" class="ghost iconish"><i class="ph ph-plus"></i><span class="lab">新增服装</span></button>
+        </div>
+        <div class="cmHint">上传正面全身试穿照 → 等「可直播」→ 试穿。系统用整张图生成新形象再切换，不裁头、不拼衣服。</div>
+      </div>
+      <div class="cmBlock">
+        <label class="cmLabel">服装列表 · 上传试穿照 · 可直播后再试穿</label>
+        <div id="commerceGrid"></div>
+        <input type="file" id="cmQuickFile" accept="image/*" style="display:none">
+      </div>
+      <div id="cmEditor">
+        <div class="edTitle" id="cmEdTitle">编辑服装</div>
+        <input type="hidden" id="cmEdId">
+        <label class="cmLabel">名称</label>
+        <input class="cmField" type="text" id="cmEdName">
+        <label class="cmLabel" style="margin-top:8px">简称（卡片显示）</label>
+        <input class="cmField" type="text" id="cmEdShort">
+        <label class="cmLabel" style="margin-top:8px">一句话介绍（可选）</label>
+        <textarea id="cmEdIntro" placeholder="例如：泡泡袖紫色套装，拍照很出片"></textarea>
+        <label class="cmLabel" style="margin-top:8px">面料短句（可选）</label>
+        <textarea id="cmEdFabric" style="min-height:40px"></textarea>
+        <label class="cmLabel" style="margin-top:8px">上身点评（可选）</label>
+        <textarea id="cmEdOnBody" style="min-height:40px"></textarea>
+        <details style="margin-top:10px">
+          <summary style="cursor:pointer;color:var(--dim);font-size:12px">高级（一般不用）</summary>
+          <label class="cmLabel" style="margin-top:8px">换装指令</label>
+          <textarea id="cmEdUserText"></textarea>
+          <label class="cmLabel" style="margin-top:8px">弹幕别名（逗号分隔）</label>
+          <input class="cmField" type="text" id="cmEdAliases">
+          <div class="cmRow" style="margin-top:8px">
+            <span class="chk-row"><input type="checkbox" id="cmEdSkip"><label class="chk-lab" for="cmEdSkip">与开播形象同款</label></span>
+          </div>
+          <div class="cmRow" style="margin-top:10px">
+            <input type="file" id="cmEdDressFile" accept="image/*" style="display:none">
+            <button type="button" id="btnCmUpDress" class="ghost iconish"><i class="ph ph-crop"></i><span class="lab">手动上传换装图</span></button>
+          </div>
+        </details>
+        <div class="cmRow" style="margin-top:10px">
+          <input type="file" id="cmEdPreviewFile" accept="image/*" style="display:none">
+          <button type="button" id="btnCmUpPreview" class="primary iconish"><i class="ph ph-image"></i><span class="lab">上传试穿照</span></button>
+          <button type="button" id="btnCmRetryPrep" class="ghost iconish"><i class="ph ph-arrows-clockwise"></i><span class="lab">重试生成</span></button>
+        </div>
+        <div class="cmHint" id="cmEdImgHint">请上传正面全身、光线均匀、只一个人的试穿照。</div>
+        <div class="cmRow" style="margin-top:10px">
+          <button id="btnCmSaveOutfit" class="primary iconish"><i class="ph ph-check"></i><span class="lab">保存</span></button>
+          <button id="btnCmDelOutfit" class="ghost iconish"><i class="ph ph-trash"></i><span class="lab">删除</span></button>
+          <button id="btnCmCloseEd" class="ghost iconish"><i class="ph ph-x"></i><span class="lab">收起</span></button>
+        </div>
+      </div>
+    </div>
+    <div class="refsPane" id="paneTemp">
+      <div class="cmHint" style="margin-bottom:10px">临时换装 / 拿商品 / 换背景。换装图请勿带人脸；切换前会先还原并等待冷却。</div>
+      <div class="cmRow">
+        <input type="file" id="refFile" accept="image/*" style="display:none">
+        <button id="btnRefPick" class="iconish"><i class="ph ph-folder-open"></i><span class="lab">选参考图</span></button>
+        <span id="refName" style="color:var(--dim); font-size:12px; flex:1">未选择</span>
+      </div>
+      <label class="cmLabel" style="margin-top:8px">或粘贴短链 / 网址</label>
+      <input class="cmField" type="text" id="refUri" placeholder="ssupload:?id=… 或 https://…">
+      <label class="cmLabel" style="margin-top:8px">动作描述 user_text</label>
+      <input class="cmField" type="text" id="refText" placeholder="例如：给小鱼换上这身衣服，贴合身体不穿模">
+      <div class="cmRow" style="margin-top:10px">
+        <button id="btnRefObj" class="iconish"><i class="ph ph-package"></i><span class="lab">拿起商品</span></button>
+        <button id="btnRefDress" class="iconish"><i class="ph ph-t-shirt"></i><span class="lab">换上衣服</span></button>
+        <button id="btnRefBg" class="iconish"><i class="ph ph-image-square"></i><span class="lab">换背景</span></button>
+        <button id="btnRefClear" class="iconish"><i class="ph ph-arrow-u-up-left"></i><span class="lab">还原</span></button>
+      </div>
+      <div class="cmHint" id="refState" style="margin-top:10px">当前：无</div>
+      <div id="refThumb"></div>
+    </div>
   </div>
-  <div class="sbar">
-    <input type="text" id="refText" placeholder="user_text 描述（很关键，如「让小鱼手持这把团扇」）">
-  </div>
-  <div class="sbar">
-    <button id="btnRefObj" class="iconish" title="让小鱼拿起图中物品"><i class="ph ph-package"></i><span class="lab">拿起这个商品</span></button>
-    <button id="btnRefDress" class="iconish" title="换装（图中请不要带人脸）"><i class="ph ph-t-shirt"></i><span class="lab">换上这身衣服</span></button>
-    <button id="btnRefBg" class="iconish" title="更换背景"><i class="ph ph-image-square"></i><span class="lab">换这个背景</span></button>
-    <button id="btnRefClear" class="iconish" title="还原参考图"><i class="ph ph-arrow-u-up-left"></i><span class="lab">还原</span></button>
-  </div>
-  <div class="sbar"><span id="refState" style="color:var(--dim); font-size:12px">当前：无</span></div>
-  <div id="refThumb"><div class="hint">
-    选一张图 → 点对应按钮即可，数秒后画面会自动变化。<br>
-    · 商品图 / 服装图请勿带人脸<br>
-    · 换装请用「换上这身衣服」<br>
-    · 若已有参考图，切换时会先自动还原并等待约 16 秒
-  </div></div>
 </div>
 
 <div id="songs">
@@ -1608,6 +1734,20 @@ button.icon-only{
           <button type="button" class="file-btn" id="btnImgPick"><i class="ph ph-image"></i><span class="lab">选择图片</span></button>
           <span class="file-name" id="s_imgName">未选择文件</span>
         </div></div>
+      <div class="row row-tools"><label>背景</label>
+        <span class="chk-row"><input type="checkbox" id="s_bg_en"><label class="chk-lab" for="s_bg_en">固定背景模式</label></span>
+        <button type="button" class="ghost" id="btnBgApply" title="按当前开关立刻挂上或卸掉">应用</button>
+      </div>
+      <div class="row" id="s_bgRow"><label></label>
+        <input type="file" id="s_bg" class="file-native" accept=".png,.jpg,.jpeg,.webp">
+        <div class="file-pick">
+          <button type="button" class="file-btn" id="btnBgPick"><i class="ph ph-image-square"></i><span class="lab">选择背景图</span></button>
+          <span class="file-name" id="s_bgName">默认棚景</span>
+        </div></div>
+      <div class="row" id="s_bgPrevRow"><label></label>
+        <img id="s_bgThumb" alt="" style="display:none;max-height:72px;max-width:160px;border-radius:8px;border:1px solid var(--line);object-fit:cover">
+        <span class="hint" style="margin:0" id="s_bgHint">开=开播/换装自动挂景；关=不挂景，直播中点应用可立刻卸掉。</span>
+      </div>
       <div class="row row-tools"><label>开场</label><input type="text" id="s_greeting" placeholder="开播先说这句（可空）"></div>
       <div class="row row-tools">
         <label>闲置</label>
@@ -1669,7 +1809,7 @@ button.icon-only{
     </div>
 
     <div class="sect"><h3>画面字幕</h3>
-      <div class="row row-tools"><label>显示</label><span class="chk-row"><input type="checkbox" id="s_cap_on"><label class="chk-lab" for="s_cap_on">画面字幕</label></span></div>
+      <div class="row row-tools"><label>显示</label><span class="chk-row"><input type="checkbox" id="s_cap_on"><label class="chk-lab" for="s_cap_on">画面字幕（默认关）</label></span></div>
       <div class="row row-inline">
         <label>偏移</label><input type="number" id="s_cap_off" min="0" max="600" step="4">
         <label>行数</label><input type="number" id="s_cap_lines" min="1" max="4" step="1">
@@ -1755,11 +1895,29 @@ const state = {liveId:null, rtc:null, joined:false, engine:null, rtcKind:"", sin
                pollTimer:null, timerTimer:null, startedAt:0, phase:"idle"};
 
 function toast(msg, bad){
+  // 直播中绝不弹顶栏提示框（会被推流拍进去）；只写右侧状态/控制台
+  const live = !!(state && (state.liveId || state.phase === "live" || state.joined));
+  const text = String(msg == null ? "" : msg);
+  try { console[bad ? "warn" : "log"]("[toast]", text); } catch (_) {}
+  if (live){
+    const box = $("toasts"); if (box) box.replaceChildren();
+    const el = $("showState") || $("refState");
+    if (el){
+      el.textContent = (bad ? "⚠ " : "") + text;
+      el.style.color = bad ? "#ffb4b4" : "var(--dim)";
+    }
+    return;
+  }
+  const box = $("toasts"); if (!box) return;
   const d = document.createElement("div");
   d.className = "toast" + (bad ? " bad" : "");
-  d.textContent = msg;
-  $("toasts").appendChild(d);
+  d.textContent = text;
+  box.appendChild(d);
   setTimeout(()=>d.remove(), 3600);
+}
+function dressTransition(ms){
+  // 不再加阴影/压暗遮罩，避免干扰 Vidu 画面稳定
+  return Promise.resolve();
 }
 async function api(path, opt){
   const headers = Object.assign({"Content-Type":"application/json"}, (opt && opt.headers) || {});
@@ -1909,7 +2067,7 @@ function capSuppress(on){
   capRender();
 }
 /* 画面内字幕层配置(设置抽屉「画面内字幕层」段 → config.json 的 stage 段) */
-const capCfg = {on: true, offsetPx: 200, lines: 3, fontPx: 17, fadeSec: 20, showSys: false,
+const capCfg = {on: false, offsetPx: 200, lines: 3, fontPx: 17, fadeSec: 20, showSys: false,
                 maskIds: true, shadow: "light"};
 
 /* 阴影强度 4 档(用户 2026-10-10: 原来的 4 层黑阴影在歌词下面像垫了条灰黑底色 → 默认调成"淡")
@@ -2067,6 +2225,7 @@ async function start(){
     }
     const res = await api("/api/live/start", {method:"POST", body:JSON.stringify({})});
     state.liveId = res.live_id;
+    try { const t = $("toasts"); if (t) t.replaceChildren(); } catch (_) {}
     state.rtc = res.rtc;
     state.startedAt = Date.now();
     $("btnStop").style.display = "";
@@ -2659,6 +2818,27 @@ function renderVipBadge(st){
   el.title = "本场贵宾（最近达标在前）：\n" +
     list.map(x => `${x.nick} · ${x.spent}钻 · ${x.count}次 · ${x.ago_s}s前`).join("\n");
 }
+
+async function refreshBuildPill(){
+  const pill = $("buildPill"); if (!pill) return;
+  try{
+    const h = await api("/api/health");
+    const b = String(h.build || "?").replace(/^20\d{2}-\d{2}-\d{2}\./, "");
+    const pid = h.pid || (h.singleton && h.singleton.pid) || "?";
+    setLab(pill, `桥 ${b} · ${pid}`);
+    const started = (h.singleton && h.singleton.started_at_iso) || "";
+    pill.title = `当前唯一桥进程\nBUILD ${h.build || "?"}\nPID ${pid}`
+      + (started ? `\n启动 ${started}` : "")
+      + `\n${(h.singleton && h.singleton.url) || location.origin + "/stage"}`;
+    pill.classList.toggle("err", h.singleton && h.singleton.mine === false);
+  }catch(e){
+    setLab(pill, "桥 离线");
+    pill.classList.add("err");
+    pill.title = "桥未响应 · 请重新启动 python -m src.main";
+  }
+}
+refreshBuildPill();
+setInterval(refreshBuildPill, 8000);
 
 async function poll(){
   try{
@@ -3426,39 +3606,33 @@ async function refApply(kind, label){
   const uri = refUriNow();
   if (!uri){ toast("先选一张参考图（或粘贴短链）", true); return; }
   const userText = ($("refText").value || "").trim() || refDefaultText(kind);
+  $("refState").textContent = `当前：切换「${label}」…`;
+  const fx = dressTransition(1300);
   try{
-    // 铁律③: 已有参考图挂着 → 先 remove 再等 16 秒, 否则新的 garment/background 常静默不生效
     const st = await api("/api/prompt");
     if (((st.mounted || []).length) > 0){
-      $("refState").textContent = "当前：还原旧参考图…";
       await api("/api/prompt", {method:"POST", body:JSON.stringify({op_type:"remove", images:[]})});
-      toast("已还原旧参考图 · 等 16 秒再挂新图…");
-      for (let s = 16; s > 0; s--){
-        $("refState").textContent = `当前：等待 ${s}s 后切换…`;
-        await new Promise(r => setTimeout(r, 1000));
-      }
+      await new Promise(r => setTimeout(r, 900));
     }
     const item = { image_uri: uri, image_id: "ref-" + Date.now().toString(36), user_text: userText };
-    if (kind) item.kind = kind;                      // 换装故意不传 kind(实测更稳)
+    if (kind) item.kind = kind;
     const t0 = Date.now() / 1000;
-    $("refState").textContent = "当前：已发送「" + label + "」· 等回执…";
     await api("/api/prompt", {method:"POST", body:JSON.stringify({op_type:"switch", images:[item]})});
-    toast(`已发送「${label}」，等待生效…`);
-    // 服务端会回 type=12 ack(2026-10-17 实锤) → 轮询确认到底成没成, 不用靠猜画面
-    for (const ms of [2500, 3000, 4000, 5000]){
+    await fx;
+    let ok = null;
+    for (const ms of [800, 1200, 1800]){
       await new Promise(r => setTimeout(r, ms));
       let st2 = null;
       try{ st2 = await api("/api/prompt"); }catch(e){ st2 = null; }
       const a = st2 && st2.ack;
-      if (a && a.at >= t0 - 1){
-        if (a.success) toast(`「${label}」已生效`);
-        else toast(`「${label}」未生效：请确认图片可访问、已先还原旧图，且图中无人脸`, true);
-        refSync();
-        return;
-      }
+      if (a && a.at >= t0 - 1){ ok = !!a.success; break; }
     }
+    $("refState").textContent = ok === false
+      ? `当前：「${label}」未生效（检查图片/无人脸）`
+      : `当前：已发送「${label}」`;
     refSync();
   }catch(e){
+    await fx;
     toast("参考图失败: " + (e.message||e), true);
     $("refState").textContent = "当前：失败（" + (e.message||e) + "）";
   }
@@ -3468,7 +3642,12 @@ $("btnRefs").addEventListener("click", ()=>{
   p.classList.toggle("open", willOpen);
   if (willOpen){
     $("cmds").classList.remove("open"); $("songs").classList.remove("open"); $("vpanel").classList.remove("open");
+    $("drawer") && $("drawer").classList.remove("open");
+    $("koubo") && $("koubo").classList.remove("open");
+    refsSwitchPane("commerce");
     refSync();
+    commerceLoad();
+    commerceShowSync();
   }
 });
 $("btnRefsX").addEventListener("click", ()=> $("refs").classList.remove("open"));
@@ -3506,6 +3685,338 @@ $("btnRefClear").addEventListener("click", async ()=>{
   catch(e){ toast("还原失败: " + (e.message||e), true); }
 });
 
+/* ───────── 带货目录（可配置）+ 自动专场 ───────── */
+const COMMERCE = { data:null, selected:"", editing:"", showTimer:null, prepTimer:null };
+function refsSwitchPane(name){
+  document.querySelectorAll("#refsTabs button").forEach(b=>{
+    b.classList.toggle("on", b.dataset.pane === name);
+  });
+  document.querySelectorAll(".refsPane").forEach(p=>{
+    p.classList.toggle("on", p.id === (name === "temp" ? "paneTemp" : "paneCommerce"));
+  });
+}
+$("tabCommerce") && $("tabCommerce").addEventListener("click", ()=> refsSwitchPane("commerce"));
+$("tabTemp") && $("tabTemp").addEventListener("click", ()=> refsSwitchPane("temp"));
+
+function commerceFillMeta(){
+  const d = COMMERCE.data || {};
+  if ($("cmTitle") && document.activeElement !== $("cmTitle")) $("cmTitle").value = d.title || "";
+  if ($("cmOpening") && document.activeElement !== $("cmOpening")) $("cmOpening").value = d.opening || "";
+  if ($("cmClosing") && document.activeElement !== $("cmClosing")) $("cmClosing").value = d.closing || "";
+  if ($("cmRate") && document.activeElement !== $("cmRate")) $("cmRate").value = d.speech_rate || "+32%";
+  if ($("cmAutoStart")) $("cmAutoStart").checked = d.auto_start !== false;
+}
+async function commerceShowSync(){
+  const el = $("showState"); if (!el) return;
+  try{
+    const st = await api("/api/commerce/show/state");
+    const phaseMap = {idle:"未开始", showcase:"串讲展示中", interactive:"弹幕互动中"};
+    el.textContent = (phaseMap[st.phase] || st.phase)
+      + (st.current_id ? ` · ${st.current_id}` : "")
+      + (st.queue ? ` · 弹幕排队${st.queue}` : "");
+    if (st.active && !COMMERCE.showTimer){
+      COMMERCE.showTimer = setInterval(commerceShowSync, 2500);
+    }
+    if (!st.active && COMMERCE.showTimer){
+      clearInterval(COMMERCE.showTimer); COMMERCE.showTimer = null;
+    }
+  }catch(e){ el.textContent = "专场状态不可用"; }
+}
+async function commerceShowStart(){
+  if (!state.liveId){ toast("请先开始直播", true); return; }
+  try{
+    await api("/api/commerce/show/start", {method:"POST", body:"{}"});
+    toast("带货专场已开始");
+    commerceShowSync();
+  }catch(e){ toast("启动失败: " + (e.message||e), true); }
+}
+async function commerceShowStop(){
+  try{
+    await api("/api/commerce/show/stop", {method:"POST", body:"{}"});
+    toast("带货专场已停止");
+    commerceShowSync();
+  }catch(e){ toast("停止失败: " + (e.message||e), true); }
+}
+$("btnShowStart") && $("btnShowStart").addEventListener("click", commerceShowStart);
+$("btnShowStop") && $("btnShowStop").addEventListener("click", commerceShowStop);
+$("btnCommerceShow") && $("btnCommerceShow").addEventListener("click", ()=>{
+  const p = $("refs");
+  if (!p.classList.contains("open")) $("btnRefs").click();
+  refsSwitchPane("commerce");
+  setTimeout(()=>{ try{ $("btnShowStart").scrollIntoView({block:"nearest"}); }catch(e){} }, 200);
+});
+
+function commerceStatusClass(it){
+  const st = (it.prepare_status || "").toLowerCase();
+  if (it.live_ready || st === "ready") return "ok";
+  if (st === "preparing") return "warn";
+  if (st === "failed") return "warn";
+  if (it.dress_ready) return "warn";
+  return "warn";
+}
+function commerceEnsurePrepPoll(){
+  const list = (COMMERCE.data && COMMERCE.data.outfits) || [];
+  const busy = list.some(x => (x.prepare_status || "").toLowerCase() === "preparing");
+  if (busy && !COMMERCE.prepTimer){
+    COMMERCE.prepTimer = setInterval(()=>{ commerceLoad(); }, 3000);
+  }else if (!busy && COMMERCE.prepTimer){
+    clearInterval(COMMERCE.prepTimer); COMMERCE.prepTimer = null;
+  }
+}
+async function commerceQuickUpload(it){
+  const input = $("cmQuickFile"); if (!input || !it || !it.id) return;
+  input.onchange = async ()=>{
+    const f = (input.files || [])[0];
+    input.value = "";
+    if (!f) return;
+    const fd = new FormData();
+    fd.append("preview", f);
+    fd.append("auto_crop_dress", "1");
+    try{
+      const r = await fetch("/api/commerce/outfits/" + encodeURIComponent(it.id) + "/images", {
+        method:"POST", body: fd
+      });
+      const data = await r.json().catch(()=>({}));
+      if (!r.ok) throw new Error((data && (data.detail || data.message)) || r.statusText);
+      COMMERCE.data = data;
+      toast("已上传，正在生成造型…");
+      commerceLoad();
+    }catch(e){ toast("上传失败: " + (e.message||e), true); }
+  };
+  input.click();
+}
+async function commerceRetryPrep(id){
+  const oid = (id || ($("cmEdId") && $("cmEdId").value) || "").trim();
+  if (!oid) return;
+  try{
+    COMMERCE.data = await api("/api/commerce/outfits/" + encodeURIComponent(oid) + "/prepare", {
+      method:"POST", body:"{}"
+    });
+    toast("已重新生成造型");
+    commerceLoad();
+  }catch(e){ toast("重试失败: " + (e.message||e), true); }
+}
+async function commerceLoad(){
+  const grid = $("commerceGrid"); if (!grid) return;
+  try{
+    COMMERCE.data = await api("/api/commerce/outfits");
+  }catch(e){
+    grid.innerHTML = `<div class="cmHint">带货目录加载失败：${e.message||e}</div>`;
+    return;
+  }
+  commerceFillMeta();
+  const list = COMMERCE.data.outfits || [];
+  grid.replaceChildren();
+  if (!list.length){
+    grid.innerHTML = `<div class="cmHint">还没有服装。点「新增服装」，再上传一张正面全身试穿照。</div>`;
+    commerceEnsurePrepPoll();
+    return;
+  }
+  list.forEach(it=>{
+    const card = document.createElement("div");
+    card.className = "commerceCard" + (COMMERCE.selected === it.id || COMMERCE.editing === it.id ? " on" : "");
+    const img = document.createElement("img");
+    img.className = "thumb";
+    img.src = "/api/commerce/assets/" + encodeURIComponent(it.ref_preview || it.ref_dress || "") + "?t=" + Date.now();
+    img.alt = it.name || it.id;
+    img.onerror = ()=>{ img.style.opacity = ".35"; };
+    const meta = document.createElement("div"); meta.className = "meta";
+    const cn = document.createElement("div"); cn.className = "cn";
+    cn.textContent = `${it.order || ""} · ${it.short || it.name || it.id}`;
+    const cs = document.createElement("div"); cs.className = "cs";
+    cs.textContent = it.prepare_error || it.intro || it.pitch || "上传试穿照后自动生成造型";
+    const tags = document.createElement("div"); tags.className = "tags";
+    const t1 = document.createElement("span");
+    t1.className = "tag " + commerceStatusClass(it);
+    t1.textContent = it.status_label || "请上传试穿照";
+    tags.append(t1);
+    meta.append(cn, cs, tags);
+    const acts = document.createElement("div"); acts.className = "acts";
+    const bUp = document.createElement("button");
+    bUp.type = "button"; bUp.className = "ghost"; bUp.textContent = "上传试穿照";
+    bUp.addEventListener("click", e=>{ e.stopPropagation(); commerceQuickUpload(it); });
+    const bDress = document.createElement("button");
+    bDress.type = "button"; bDress.className = "primary"; bDress.textContent = "试穿";
+    bDress.disabled = !it.can_dress;
+    bDress.title = it.live_ready ? "用试穿形象切换（推荐）" : (it.can_dress ? "降级参考图试穿" : "请先上传并等可直播");
+    bDress.addEventListener("click", e=>{ e.stopPropagation(); commerceDress(it); });
+    const bEdit = document.createElement("button");
+    bEdit.type = "button"; bEdit.className = "ghost"; bEdit.textContent = "改名";
+    bEdit.addEventListener("click", e=>{ e.stopPropagation(); commerceOpenEditor(it); });
+    if ((it.prepare_status || "") === "failed"){
+      const bRetry = document.createElement("button");
+      bRetry.type = "button"; bRetry.className = "ghost"; bRetry.textContent = "重试";
+      bRetry.addEventListener("click", e=>{ e.stopPropagation(); commerceRetryPrep(it.id); });
+      acts.append(bUp, bRetry, bDress, bEdit);
+    } else {
+      acts.append(bUp, bDress, bEdit);
+    }
+    card.append(img, meta, acts);
+    grid.appendChild(card);
+  });
+  commerceEnsurePrepPoll();
+}
+function commerceOpenEditor(it){
+  COMMERCE.editing = it.id;
+  const ed = $("cmEditor"); if (!ed) return;
+  ed.classList.add("open");
+  $("cmEdTitle").textContent = `编辑 · ${it.short || it.name || it.id}`;
+  $("cmEdId").value = it.id;
+  $("cmEdName").value = it.name || "";
+  $("cmEdShort").value = it.short || "";
+  $("cmEdIntro").value = it.intro || "";
+  $("cmEdFabric").value = it.fabric_short || "";
+  $("cmEdOnBody").value = it.on_body || "";
+  $("cmEdUserText").value = it.user_text || "";
+  $("cmEdAliases").value = (it.aliases || []).join(",");
+  $("cmEdSkip").checked = !!it.skip_if_avatar;
+  $("cmEdImgHint").textContent = it.prepare_error
+    || `状态：${it.status_label || "—"} · 试穿照 ${it.ref_preview || "无"}`;
+  commerceLoad();
+  try{ ed.scrollIntoView({block:"nearest"}); }catch(e){}
+}
+function commerceCloseEditor(){
+  COMMERCE.editing = "";
+  $("cmEditor") && $("cmEditor").classList.remove("open");
+  commerceLoad();
+}
+async function commerceSaveMeta(){
+  try{
+    COMMERCE.data = await api("/api/commerce/catalog", {
+      method:"PUT",
+      body: JSON.stringify({
+        title: ($("cmTitle").value || "").trim(),
+        opening: ($("cmOpening").value || "").trim(),
+        closing: ($("cmClosing").value || "").trim(),
+        speech_rate: ($("cmRate").value || "").trim() || "+32%",
+        auto_start: !!$("cmAutoStart").checked,
+      })
+    });
+    commerceFillMeta();
+    toast("专场文案已保存");
+  }catch(e){ toast("保存失败: " + (e.message||e), true); }
+}
+async function commerceAddOutfit(){
+  try{
+    const res = await api("/api/commerce/outfits", {
+      method:"POST",
+      body: JSON.stringify({ name:"新服装", short:"新款" })
+    });
+    COMMERCE.data = res;
+    toast("已新增服装槽位，请上传图片并填写文案");
+    const hit = (res.outfits || []).slice(-1)[0] || res.outfit;
+    if (hit) commerceOpenEditor(hit);
+    else commerceLoad();
+  }catch(e){ toast("新增失败: " + (e.message||e), true); }
+}
+async function commerceSaveOutfit(){
+  const id = ($("cmEdId").value || "").trim();
+  if (!id) return;
+  try{
+    const aliases = ($("cmEdAliases").value || "").split(/[,，]/).map(s=>s.trim()).filter(Boolean);
+    const res = await api("/api/commerce/outfits/" + encodeURIComponent(id), {
+      method:"PUT",
+      body: JSON.stringify({
+        name: ($("cmEdName").value || "").trim(),
+        short: ($("cmEdShort").value || "").trim(),
+        intro: ($("cmEdIntro").value || "").trim(),
+        fabric_short: ($("cmEdFabric").value || "").trim(),
+        on_body: ($("cmEdOnBody").value || "").trim(),
+        user_text: ($("cmEdUserText").value || "").trim(),
+        aliases,
+        skip_if_avatar: !!$("cmEdSkip").checked,
+      })
+    });
+    COMMERCE.data = res;
+    toast("服装文案已保存");
+    const hit = (res.outfits || []).find(x => x.id === id) || res.outfit;
+    if (hit) commerceOpenEditor(hit);
+    else commerceLoad();
+  }catch(e){ toast("保存失败: " + (e.message||e), true); }
+}
+async function commerceDeleteOutfit(){
+  const id = ($("cmEdId").value || "").trim();
+  if (!id) return;
+  // 直播中不用系统 confirm（会挡画面）；直接删
+  if (state.liveId){ /* skip confirm */ }
+  else if (!confirm("确定删除这套服装？素材也会删掉。")) return;
+  try{
+    COMMERCE.data = await api("/api/commerce/outfits/" + encodeURIComponent(id), {method:"DELETE"});
+    toast("已删除");
+    commerceCloseEditor();
+  }catch(e){ toast("删除失败: " + (e.message||e), true); }
+}
+async function commerceUploadImage(kind){
+  const id = ($("cmEdId").value || "").trim();
+  if (!id){ toast("请先打开要编辑的服装", true); return; }
+  const input = kind === "dress" ? $("cmEdDressFile") : $("cmEdPreviewFile");
+  if (!input) return;
+  input.onchange = async ()=>{
+    const f = (input.files || [])[0];
+    input.value = "";
+    if (!f) return;
+    const fd = new FormData();
+    if (kind === "dress") fd.append("dress", f);
+    else { fd.append("preview", f); fd.append("auto_crop_dress", "1"); }
+    try{
+      const r = await fetch("/api/commerce/outfits/" + encodeURIComponent(id) + "/images", {
+        method:"POST", body: fd
+      });
+      const data = await r.json().catch(()=>({}));
+      if (!r.ok) throw new Error((data && (data.detail || data.message)) || r.statusText);
+      COMMERCE.data = data;
+      toast(kind === "dress" ? "换装图已上传" : "试穿照已上传，正在生成造型…");
+      const hit = (data.outfits || []).find(x => x.id === id) || data.outfit;
+      if (hit) commerceOpenEditor(hit);
+      else commerceLoad();
+    }catch(e){ toast("上传失败: " + (e.message||e), true); }
+  };
+  input.click();
+}
+$("btnCmSaveMeta") && $("btnCmSaveMeta").addEventListener("click", commerceSaveMeta);
+$("btnCmAdd") && $("btnCmAdd").addEventListener("click", commerceAddOutfit);
+$("btnCmSaveOutfit") && $("btnCmSaveOutfit").addEventListener("click", commerceSaveOutfit);
+$("btnCmDelOutfit") && $("btnCmDelOutfit").addEventListener("click", commerceDeleteOutfit);
+$("btnCmCloseEd") && $("btnCmCloseEd").addEventListener("click", commerceCloseEditor);
+$("btnCmUpPreview") && $("btnCmUpPreview").addEventListener("click", ()=> commerceUploadImage("preview"));
+$("btnCmUpDress") && $("btnCmUpDress").addEventListener("click", ()=> commerceUploadImage("dress"));
+$("btnCmRetryPrep") && $("btnCmRetryPrep").addEventListener("click", ()=> commerceRetryPrep());
+
+async function commerceDress(it){
+  if (!state.liveId){ toast("请先开始直播", true); return; }
+  if (!it || !it.id){ toast("无效服装", true); return; }
+  if (!it.can_dress){
+    toast(it.prepare_error || "请先上传试穿照，等变成「可直播」", true);
+    return;
+  }
+  if ((it.prepare_status || "") === "preparing"){
+    toast("造型还在生成中，请稍等", true); return;
+  }
+  COMMERCE.selected = it.id;
+  commerceLoad();
+  if ($("refText")) $("refText").value = it.user_text || "";
+  if ($("showState")) $("showState").textContent = `试穿 · ${it.short || it.name}`;
+  const fx = dressTransition(it.live_ready ? 1200 : 1800);
+  try{
+    const out = await api("/api/commerce/dress", {method:"POST", body:JSON.stringify({outfit_id: it.id})});
+    await fx;
+    if (out && out.skipped){
+      toast(out.message || "已是当前形象，请点另一套");
+      if ($("showState")) $("showState").textContent = `已是 · ${it.short || it.name}`;
+      return;
+    }
+    const mode = (out && out.mode) || "";
+    if ($("showState")) $("showState").textContent = `当前 · ${it.short || it.name}` + (mode === "switch_avatar" ? "（已切形象）" : "");
+    toast(`已切换到「${it.short || it.name}」`);
+    refPickShow("/api/commerce/assets/" + encodeURIComponent(it.ref_preview || it.ref_dress || ""),
+      `${it.name}`);
+    refSync();
+  }catch(e){
+    await fx;
+    toast("试穿失败: " + (e.message||e), true);
+    if ($("showState")) $("showState").textContent = "试穿失败";
+  }
+}
 /* ───────── Stage B: 自动匹配开关 / ⭐Top10 / 确认条(3s 轮询 /api/dmcmd/state) ─────────
    off=纯手点(用户拍板) · confirm=T0直发+T2结果进确认条 · auto=T2结果也直发。
    计数在桥端 /api/cmd 与路由触发处统一进行, 1 天滚动排序。 */
@@ -4010,7 +4521,8 @@ async function loadSettings(){
     $("s_dan_interval").value = Math.round(((s.danmaku||{}).read_interval_ms ?? 20000) / 1000);
     $("s_dan_vip_interval").value = Math.round(((s.danmaku||{}).vip_min_interval_ms ?? 5000) / 1000);
     { const st = s.stage || {};
-      capCfg.on = st.cap_overlay !== false;
+      // 直播默认不盖画面字幕（推流更干净）；设置里可手动打开
+      capCfg.on = st.cap_overlay === true;
       capCfg.offsetPx = Number(st.cap_offset_px ?? 200);
       capCfg.lines = Math.max(1, Math.min(4, Number(st.cap_lines ?? 3)));
       capCfg.fontPx = Math.max(10, Number(st.cap_font_px ?? 17));
@@ -4032,10 +4544,46 @@ async function loadSettings(){
       if (act.library_id != null && act.library_id !== "") $("s_act_lib").value = String(act.library_id);
     }
     syncModelUi();
+    loadBackgroundSettings();
   }catch(e){ toast("读取设置失败: " + (e.message||e), true); }
   loadPersonas();
   loadPatrons();
   loadLiveRooms();
+}
+async function loadBackgroundSettings(){
+  try{
+    const b = await api("/api/background");
+    const on = b.enabled !== false;
+    if ($("s_bg_en")) $("s_bg_en").checked = on;
+    if ($("s_bgName")) $("s_bgName").textContent = b.ref_name || "默认棚景";
+    const thumb = $("s_bgThumb");
+    if (thumb && b.has_file){
+      thumb.src = b.preview_url || "/api/background/preview";
+      thumb.style.display = on ? "" : "none";
+    }else if (thumb){ thumb.style.display = "none"; }
+    syncBgUi(on);
+  }catch(e){ /* 旧桥无此接口时静默 */ }
+}
+function syncBgUi(on){
+  const en = (typeof on === "boolean") ? on : !!( $("s_bg_en") && $("s_bg_en").checked );
+  ["s_bgRow", "s_bgPrevRow"].forEach(id=>{
+    const el = $(id); if (el) el.style.opacity = en ? "1" : ".45";
+  });
+  if ($("btnBgPick")) $("btnBgPick").disabled = !en;
+  if ($("s_bgHint")) $("s_bgHint").textContent = en
+    ? "开=开播/换装自动挂景；关=不挂景。改开关后会立刻保存。"
+    : "已关闭固定背景；开播与换装都不会挂景。";
+}
+async function setBackgroundEnabled(on, applyNow){
+  const en = !!on;
+  syncBgUi(en);
+  const body = {
+    enabled: en,
+    apply_on_start: en,
+    reapply_after_avatar_switch: en,
+    apply_now: !!applyNow,
+  };
+  return api("/api/background", {method:"POST", body: JSON.stringify(body)});
 }
 async function loadLiveRooms(){
   try{
@@ -4079,6 +4627,9 @@ $("btnSave").addEventListener("click", async ()=>{
             cap_show_sys: !!capCfg.showSys,
             mask_ids: $("s_cap_mask") ? $("s_cap_mask").checked : capCfg.maskIds !== false,
             shadow: capCfg.shadow || "light"},
+    background: {enabled: $("s_bg_en") ? !!$("s_bg_en").checked : false,
+                 apply_on_start: $("s_bg_en") ? !!$("s_bg_en").checked : false,
+                 reapply_after_avatar_switch: $("s_bg_en") ? !!$("s_bg_en").checked : false},
     /* temperature / max_tokens 不在客户页暴露，保留后端 config；
        选了人设时不要把文本框写回 llm.system_prompt（改人设用「保存到当前人设」）。 */
     ...($("s_llm_sys").dataset.ro === "1" ? {} : {llm: {system_prompt: $("s_llm_sys").value}}),
@@ -4138,6 +4689,41 @@ $("s_img").addEventListener("change", ()=>{
     }catch(e){ toast("保存失败: " + (e.message||e), true); }
   };
   rd.readAsDataURL(f);
+});
+$("btnBgPick") && $("btnBgPick").addEventListener("click", ()=> $("s_bg").click());
+$("s_bg") && $("s_bg").addEventListener("change", async ()=>{
+  const f = ($("s_bg").files || [])[0];
+  if (!f) return;
+  if (!/^image\//.test(f.type || "")) return toast("只支持图片", true);
+  if (f.size > 12 * 1024 * 1024) return toast("背景图太大（>12MB）", true);
+  if ($("s_bgName")){ $("s_bgName").textContent = f.name; $("s_bgName").classList.add("has"); }
+  const fd = new FormData();
+  fd.append("file", f);
+  try{
+    const r = await fetch("/api/background/upload", {method:"POST", body: fd});
+    const d = await r.json().catch(()=>({}));
+    if (!r.ok) throw new Error(d.detail || d.message || ("HTTP " + r.status));
+    toast(d.applied && d.applied.ok ? "背景已更新并挂上" : "背景已保存（开播后自动挂）");
+    loadBackgroundSettings();
+  }catch(e){ toast("背景上传失败: " + (e.message||e), true); }
+});
+$("s_bg_en") && $("s_bg_en").addEventListener("change", async ()=>{
+  const en = !!$("s_bg_en").checked;
+  try{
+    await setBackgroundEnabled(en, true);
+    toast(en ? "已开启固定背景" : "已关闭固定背景");
+  }catch(e){
+    $("s_bg_en").checked = !en;
+    syncBgUi(!en);
+    toast("背景开关失败: " + (e.message||e), true);
+  }
+});
+$("btnBgApply") && $("btnBgApply").addEventListener("click", async ()=>{
+  try{
+    const en = $("s_bg_en") ? !!$("s_bg_en").checked : false;
+    await setBackgroundEnabled(en, true);
+    toast(en ? "已应用固定背景" : "已卸掉固定背景");
+  }catch(e){ toast("背景应用失败: " + (e.message||e), true); }
 });
 
 /* ───────── 抽屉 / 键盘 ───────── */
@@ -4322,6 +4908,13 @@ $("btnKoubo").addEventListener("click", ()=>{
 $("btnKouboX").addEventListener("click", ()=>$("koubo").classList.remove("open"));
 ["btnCmds","btnRefs","btnSongs","voicePill"].forEach(id=>{ const el=$(id); if(el) el.addEventListener("click", ()=>$("koubo").classList.remove("open")); });
 $("kbSplit").addEventListener("click", kbSplit);
+$("kbLoadCommerce").addEventListener("click", async ()=>{
+  try{
+    const r = await api("/api/commerce/script");
+    $("kbText").value = r.text || "";
+    toast("已载入带货口播稿，可点「切分」");
+  }catch(e){ toast("载入口播稿失败: " + (e.message||e), true); }
+});
 $("kbTtsAll").addEventListener("click", async ()=>{
   try { const r = await api("/api/koubo/tts_all", {method:"POST", body: JSON.stringify({only_missing:true})});
         toast(r.total ? `开始合成 ${r.total} 段` : "没有需要合成的段"); await kbLoad(true); }

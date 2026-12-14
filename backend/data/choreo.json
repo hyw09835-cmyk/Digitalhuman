@@ -1,39 +1,31 @@
 {
-  "enabled": false,
-  "step_gap_s": 2,
-  "group_gap_s": 15,
+  "enabled": true,
+  "step_gap_s": 4.5,
+  "group_gap_s": 9,
   "step_order": "random",
   "groups": [
     {
-      "id": "g1",
-      "name": "招牌小动作",
+      "id": "commerce-host",
+      "name": "带货主播动作",
       "steps": [
-        {
-          "cmd": "双马尾",
-          "gap_s": null
-        },
-        {
-          "cmd": "凑近看弹幕",
-          "gap_s": null
-        },
-        {
-          "cmd": "歪头笑",
-          "gap_s": null
-        }
+        { "cmd": "面对镜头轻轻点头微笑", "gap_s": 4.5 },
+        { "cmd": "右手掌心朝镜头轻轻介绍一下这身衣服", "gap_s": 5 },
+        { "cmd": "侧身半步展示全身造型再回正看镜头", "gap_s": 5 },
+        { "cmd": "双手在腰侧比划一下版型和长度", "gap_s": 4.5 },
+        { "cmd": "身体微微前倾像在看弹幕再微笑", "gap_s": 4 },
+        { "cmd": "抬手轻轻整理袖口或衣领", "gap_s": 4 },
+        { "cmd": "对镜头挥手打个招呼", "gap_s": 4 },
+        { "cmd": "自然歪头看向镜头笑一下", "gap_s": 4 }
       ]
     },
     {
-      "id": "g2",
-      "name": "害羞三连",
+      "id": "commerce-cta",
+      "name": "带货促单动作",
       "steps": [
-        {
-          "cmd": "对镜头比心",
-          "gap_s": null
-        },
-        {
-          "cmd": "戳脸颊卖萌",
-          "gap_s": null
-        }
+        { "cmd": "双手比心对着镜头", "gap_s": 4 },
+        { "cmd": "伸出一根手指像在提示扣数字", "gap_s": 4 },
+        { "cmd": "双手张开像在展示好物再收回", "gap_s": 4.5 },
+        { "cmd": "点头确认的样子看向镜头", "gap_s": 3.5 }
       ]
     }
   ]

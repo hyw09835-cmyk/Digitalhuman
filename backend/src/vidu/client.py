@@ -146,6 +146,16 @@ async def create_avatar(image_uri: str, name: str = "", timeout: float = 300) ->
     return await _check(r)
 
 
+async def get_avatar(avatar_id: str, timeout: float = 15) -> dict:
+    """查询单个形象资产（status: created/processing/success/failed）。"""
+    aid = str(avatar_id or "").strip()
+    if not aid:
+        raise RuntimeError("avatar_id 为空")
+    r = await _http().get(_url(f"/live/v1/avatars/{aid}"), headers=_headers(),
+                          timeout=timeout)
+    return await _check(r)
+
+
 async def delete_avatar(avatar_id: str, timeout: float = 30) -> dict:
     r = await _http().delete(_url(f"/live/v1/avatars/{avatar_id}"),
                              headers=_headers(), timeout=timeout)

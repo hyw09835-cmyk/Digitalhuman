@@ -19,6 +19,17 @@
           POST /api/settings/reload       外部手改 config.json 后强制重读
   动作库  GET/POST /api/actions/libs      列表/新建; .../actions 列表/新增
   其他    GET  /api/credits               积分余额
+  带货    GET  /api/commerce/outfits      服装目录
+          PUT  /api/commerce/catalog      专场文案/语速/自动开场
+          POST /api/commerce/outfits      新增服装槽位
+          PUT  /api/commerce/outfits/{id} 更新服装文案
+          POST /api/commerce/outfits/{id}/images  上传预览图/换装图
+          DELETE /api/commerce/outfits/{id}
+          GET  /api/commerce/assets/{name} 参考图预览
+          POST /api/commerce/dress        按目录 id 一键换装
+          GET  /api/commerce/show/state   专场状态
+          POST /api/commerce/show/start   自动串讲+互动
+          POST /api/commerce/show/stop    停止专场
 """
 from __future__ import annotations
 
@@ -33,13 +44,14 @@ import time
 
 _FILE_RE = re.compile(r"^[^\\/]+$")          # 点播文件名: 只允许纯文件名(防目录穿越)
 
-from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response
 from pydantic import BaseModel
 
 from . import config as appconf
 from . import logging_setup
 from . import dm_router
+from . import commerce_show as _commerce_show
 from . import koubo as _koubo
 from .engine import Engine
 from .tts import audio
@@ -56,8 +68,10 @@ STAGE = ROOT / "stage"
 
 app = FastAPI(title="vidu-dh-s2-component")
 app.include_router(_koubo.router)   # 口播工作台(切分/分段合成/连播)
+app.include_router(_commerce_show.router)  # 带货专场自动导演
 engine = Engine()
 _koubo.init(engine)
+_commerce_show.init(engine)
 # 动作**真正发出**时的回调(2026-10-16): 手动直发登记改由 engine 回调触发, 而不是
 # 在 /api/cmd 里"受理即登记" —— 唱歌窗口内连点会被节流合并, 特效高亮/日志必须反映
 # 真正发给 Vidu 的那一条(否则画面亮 10 次、她只做 3 个)。
@@ -350,11 +364,21 @@ async def stage():
 
 @app.get("/api/health")
 async def health():
-    """build = 当前进程加载的代码版本 —— 确认"改动是否真的生效/要不要重启桥"。
-    末尾四项是本场"断流/断续"取证(2026-10-10): 一次断流到底发生在哪一步。"""
+    """build/pid = 当前锁定进程 —— 确认「改动是否生效 / 哪个进程能用」。"""
+    import os as _os
+    from . import singleton as _singleton
     sig = engine.sig
+    meta = _singleton.read_meta()
     return {"ok": True, "ts": time.time(), "phase": engine.phase,
             "build": engine.BUILD,
+            "pid": _os.getpid(),
+            "singleton": {
+                "pid": meta.get("pid"),
+                "build": meta.get("build"),
+                "url": meta.get("url"),
+                "started_at_iso": meta.get("started_at_iso"),
+                "mine": int(meta.get("pid") or 0) == _os.getpid(),
+            },
             "song_playing": engine._song_playing,
             "chat_busy": engine._chat_busy,
             "danmaku_pending": len(engine._dan_vipq) + (1 if engine._dan_latest else 0),
@@ -1431,7 +1455,7 @@ async def prompt_op(body: PromptBody):
     op = (body.op_type or "switch").strip().lower()
     if op == "remove":
         try:
-            return await engine.prompt_op([], "remove")
+            return await engine.prompt_op([], "remove", holder="manual", force=True, cool_s=0)
         except RuntimeError as e:
             raise err(409, str(e)) from e
     if op != "switch":
@@ -1456,9 +1480,10 @@ async def prompt_op(body: PromptBody):
             item["user_text"] = it.user_text.strip()[:200]
         images.append(item)
     try:
-        return await engine.prompt_op(images, "switch")
+        return await engine.prompt_op(images, "switch", holder="manual", force=True)
     except RuntimeError as e:
-        raise err(502, str(e)) from e
+        msg = str(e)
+        raise err(409 if ("占用" in msg or "冷却" in msg) else 502, msg) from e
 
 
 @app.get("/api/refs")
@@ -1468,8 +1493,710 @@ async def refs_list():
     items = []
     for p in sorted(REFS_DIR.iterdir()):
         if p.is_file() and p.suffix.lower() in (".jpg", ".jpeg", ".png", ".webp"):
+            if p.name.startswith("_"):
+                continue
             items.append({"name": p.name, "size": p.stat().st_size})
     return {"ok": True, "dir": str(REFS_DIR), "items": items}
+
+
+# ───────────────────────── 固定直播背景(S3 kind=background) ─────────────────────────
+
+def _bg_file_path(name: str = "") -> pathlib.Path | None:
+    safe = pathlib.Path((name or "").strip() or "live-studio-bg.jpg").name
+    if not safe or safe.startswith(".") or ".." in safe:
+        return None
+    for base in (REFS_DIR, ROOT / "assets" / "commerce", ROOT / "assets"):
+        p = base / safe
+        if p.is_file() and p.suffix.lower() in (".jpg", ".jpeg", ".png", ".webp"):
+            return p
+    return None
+
+
+@app.get("/api/background")
+async def background_get():
+    """当前背景配置 + 本场挂载状态。"""
+    cfg = dict((appconf.load().get("background") or {}))
+    name = (cfg.get("ref_name") or "live-studio-bg.jpg").strip()
+    p = _bg_file_path(name)
+    st = engine.prompt_state().get("background") or {}
+    return {
+        "ok": True,
+        "enabled": bool(cfg.get("enabled", True)),
+        "ref_name": name,
+        "has_file": bool(p),
+        "preview_url": f"/api/background/preview?t={int(p.stat().st_mtime) if p else 0}",
+        "apply_on_start": bool(cfg.get("apply_on_start", True)),
+        "reapply_after_avatar_switch": bool(cfg.get("reapply_after_avatar_switch", True)),
+        "user_text": (cfg.get("user_text") or ""),
+        "session": st,
+        "model": (appconf.load().get("model") or engine.model or ""),
+    }
+
+
+@app.get("/api/background/preview")
+async def background_preview():
+    cfg = appconf.load().get("background") or {}
+    p = _bg_file_path((cfg.get("ref_name") or "live-studio-bg.jpg"))
+    if not p:
+        raise err(404, "还没有背景图")
+    return FileResponse(p, media_type=_ctype_of(p))
+
+
+class BackgroundBody(BaseModel):
+    enabled: bool | None = None
+    ref_name: str | None = None
+    user_text: str | None = None
+    apply_on_start: bool | None = None
+    reapply_after_avatar_switch: bool | None = None
+    apply_now: bool = False
+
+
+@app.post("/api/background")
+async def background_post(body: BackgroundBody):
+    """更新背景开关/文案；可选立刻在直播中挂上或卸掉。"""
+    patch: dict = {}
+    if body.enabled is not None:
+        en = bool(body.enabled)
+        patch["enabled"] = en
+        # 关开关时一并关掉开播/换装后自动挂，避免「关了又被重挂」
+        if not en:
+            patch["apply_on_start"] = False
+            patch["reapply_after_avatar_switch"] = False
+        elif body.apply_on_start is None and body.reapply_after_avatar_switch is None:
+            patch["apply_on_start"] = True
+            patch["reapply_after_avatar_switch"] = True
+    if body.ref_name is not None:
+        name = pathlib.Path(body.ref_name.strip()).name
+        if name and not _bg_file_path(name):
+            raise err(404, f"refs/ 里没有 {name}")
+        patch["ref_name"] = name
+    if body.user_text is not None:
+        patch["user_text"] = (body.user_text or "")[:200]
+    if body.apply_on_start is not None:
+        patch["apply_on_start"] = bool(body.apply_on_start)
+    if body.reapply_after_avatar_switch is not None:
+        patch["reapply_after_avatar_switch"] = bool(body.reapply_after_avatar_switch)
+    if patch:
+        appconf.patch({"background": patch})
+        if "ref_name" in patch:
+            engine._bg_cached_uri = ""
+            engine._bg_active = False
+    applied = None
+    if body.apply_now:
+        en_now = bool((appconf.load().get("background") or {}).get("enabled", True))
+        try:
+            if en_now:
+                applied = await engine.apply_session_background(reason="manual", force=True)
+            else:
+                applied = await engine.clear_session_background(reason="manual_off")
+        except RuntimeError as e:
+            raise err(409 if "会话" in str(e) else 502, str(e)) from e
+    return {"ok": True, "settings": (appconf.public().get("background") or {}),
+            "applied": applied}
+
+
+@app.post("/api/background/upload")
+async def background_upload(file: UploadFile = File(...)):
+    """上传并设为固定直播背景；直播中会清缓存，下次开播/点重挂生效。"""
+    raw = await file.read()
+    if not raw:
+        raise err(400, "空文件")
+    if len(raw) > 12 * 1024 * 1024:
+        raise err(400, "背景图太大（>12MB）")
+    ctype = (file.content_type or "").lower()
+    if ctype and not ctype.startswith("image/"):
+        raise err(400, "只支持图片")
+    name = pathlib.Path(file.filename or "live-bg.jpg").name
+    ext = pathlib.Path(name).suffix.lower()
+    if ext not in (".jpg", ".jpeg", ".png", ".webp"):
+        ext = ".jpg"
+        name = "live-custom-bg.jpg"
+    else:
+        name = f"live-custom-bg{ext}"
+    REFS_DIR.mkdir(parents=True, exist_ok=True)
+    dest = REFS_DIR / name
+    dest.write_bytes(raw)
+    appconf.patch({"background": {
+        "enabled": True,
+        "ref_name": name,
+        "image_uri": "",
+        "apply_on_start": True,
+        "reapply_after_avatar_switch": True,
+    }})
+    engine._bg_cached_uri = ""
+    engine._bg_active = False
+    applied = None
+    if engine._ws_ok():
+        try:
+            applied = await engine.apply_session_background(reason="upload", force=True)
+        except Exception as e:  # noqa: BLE001
+            applied = {"ok": False, "error": str(e)[:120]}
+    return {
+        "ok": True,
+        "ref_name": name,
+        "preview_url": f"/api/background/preview?t={int(dest.stat().st_mtime)}",
+        "applied": applied,
+    }
+
+
+# ───────────────────────── 带货服装目录(commerce) ─────────────────────────
+COMMERCE_CATALOG = ROOT / "data" / "commerce-outfits.json"
+COMMERCE_ASSETS = ROOT / "assets" / "commerce"
+
+
+def _load_commerce() -> dict:
+    if not COMMERCE_CATALOG.is_file():
+        return {"title": "", "outfits": [], "switch_wait_seconds": 16}
+    try:
+        import json as _json
+        return _json.loads(COMMERCE_CATALOG.read_text(encoding="utf-8"))
+    except Exception as e:  # noqa: BLE001
+        raise err(500, f"带货目录读取失败: {e}") from e
+
+
+def _save_commerce(data: dict) -> None:
+    """原子写入带货目录 JSON（面向客户可配置，不改代码）。"""
+    import json as _json
+    COMMERCE_CATALOG.parent.mkdir(parents=True, exist_ok=True)
+    COMMERCE_ASSETS.mkdir(parents=True, exist_ok=True)
+    tmp = COMMERCE_CATALOG.with_suffix(".tmp")
+    tmp.write_text(_json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    tmp.replace(COMMERCE_CATALOG)
+
+
+def _commerce_asset(name: str) -> pathlib.Path | None:
+    """只允许纯文件名, 优先 assets/commerce, 其次 refs/。"""
+    safe = pathlib.Path(name).name
+    if safe != name or not safe or safe.startswith(".") or ".." in name:
+        return None
+    for base in (COMMERCE_ASSETS, REFS_DIR):
+        p = base / safe
+        if p.is_file() and p.suffix.lower() in (".jpg", ".jpeg", ".png", ".webp"):
+            return p
+    return None
+
+
+def _commerce_prepare_label(status: str, *, avatar_ready: bool, dress_ready: bool = False) -> str:
+    st = (status or "").strip().lower()
+    if st == "ready" and avatar_ready:
+        return "可直播"
+    if st == "preparing":
+        return "生成造型中…"
+    if st == "failed":
+        return "生成失败·点重试"
+    if avatar_ready:
+        return "可直播"
+    return "请上传试穿照"
+
+
+def _commerce_outfits_payload(data: dict | None = None) -> dict:
+    data = data or _load_commerce()
+    outfits = []
+    for it in data.get("outfits") or []:
+        row = dict(it)
+        dress = str(row.get("ref_dress") or "")
+        preview = str(row.get("ref_preview") or "")
+        aid = str(row.get("avatar_id") or "").strip()
+        st = str(row.get("prepare_status") or "").strip().lower()
+        row["dress_ready"] = bool(_commerce_asset(dress)) if dress else False
+        row["preview_ready"] = bool(_commerce_asset(preview)) if preview else False
+        row["avatar_ready"] = bool(aid) and st == "ready"
+        if not st:
+            st = "ready" if row["avatar_ready"] else ("none" if not row["preview_ready"] else "none")
+            row["prepare_status"] = st
+        row["live_ready"] = bool(row["avatar_ready"])
+        # 小白模式：只有形象就绪才能试穿（不再用裁头参考图）
+        row["can_dress"] = bool(row["live_ready"])
+        row["status_label"] = _commerce_prepare_label(
+            st, avatar_ready=row["avatar_ready"], dress_ready=False)
+        outfits.append(row)
+    outfits.sort(key=lambda x: int(x.get("order") or 0))
+    return {
+        "ok": True,
+        "title": data.get("title") or "",
+        "avatar_note": data.get("avatar_note") or "",
+        "opening": data.get("opening") or "",
+        "closing": data.get("closing") or "",
+        "auto_start": bool(data.get("auto_start", True)),
+        "speech_rate": data.get("speech_rate") or "+32%",
+        "switch_wait_seconds": int(data.get("switch_wait_seconds") or 16),
+        "avatar_outfit_id": data.get("avatar_outfit_id") or "",
+        "koubo_script": "koubo/scripts/outfit-showcase.txt",
+        "beginner_mode": True,
+        "outfits": outfits,
+    }
+
+
+# 小白模式：上传试穿照后后台建形象（同 id 不并发）
+_OUTFIT_PREP_TASKS: dict[str, asyncio.Task] = {}
+
+
+def _patch_outfit_fields(oid: str, **fields) -> dict | None:
+    data = _load_commerce()
+    outfits = list(data.get("outfits") or [])
+    hit = next((x for x in outfits if str(x.get("id")) == oid), None)
+    if not hit:
+        return None
+    for k, v in fields.items():
+        hit[k] = v
+    data["outfits"] = outfits
+    _save_commerce(data)
+    return hit
+
+
+async def _prepare_outfit_avatar(oid: str) -> None:
+    """上传试穿照 → create_avatar → 轮询 success。用户只看到「生成造型中→可直播」。"""
+    oid = (oid or "").strip()
+    try:
+        data = _load_commerce()
+        hit = next((x for x in (data.get("outfits") or []) if str(x.get("id")) == oid), None)
+        if not hit:
+            return
+        preview = str(hit.get("ref_preview") or "")
+        p = _commerce_asset(preview)
+        if not p:
+            _patch_outfit_fields(oid, prepare_status="failed",
+                                 prepare_error="找不到试穿照，请重新上传")
+            return
+        # 轻校验：能打开、别太小
+        try:
+            from PIL import Image
+            im = Image.open(p)
+            w, h = im.size
+            if min(w, h) < 256:
+                _patch_outfit_fields(
+                    oid, prepare_status="failed",
+                    prepare_error="图片太小，请上传更清晰的正面全身试穿照")
+                return
+        except Exception:  # noqa: BLE001
+            pass
+        _patch_outfit_fields(oid, prepare_status="preparing", prepare_error="",
+                             avatar_id="")
+        _configure_vu()
+        uri = await vu.upload_bytes(p.read_bytes(), _ctype_of(p))
+        name = str(hit.get("short") or hit.get("name") or oid)[:20]
+        created = await vu.create_avatar(uri, name=f"带货-{name}")
+        item = created.get("avatar") or created.get("item") or created
+        aid = str(item.get("id") or item.get("avatar_id") or "").strip()
+        if not aid:
+            _patch_outfit_fields(oid, prepare_status="failed",
+                                 prepare_error="平台未返回形象 ID，请换张图重试")
+            return
+        _patch_outfit_fields(oid, avatar_id=aid, prepare_status="preparing",
+                             prepare_error="")
+        # 轮询直到 success / failed
+        st = str(item.get("status") or "created")
+        for _ in range(60):
+            if st in ("success", "failed"):
+                break
+            await asyncio.sleep(3)
+            try:
+                d = await vu.get_avatar(aid)
+            except Exception:  # noqa: BLE001
+                # 列表兜底
+                try:
+                    listed = await vu.list_avatars(0, 50)
+                    items = listed.get("items") or listed.get("avatars") or []
+                    d = next((x for x in items if str(x.get("id")) == aid), {}) or {}
+                except Exception:  # noqa: BLE001
+                    d = {}
+            av = d.get("avatar") or d
+            st = str(av.get("status") or st)
+            _patch_outfit_fields(oid, avatar_id=aid, prepare_status="preparing")
+        if st == "success":
+            _patch_outfit_fields(oid, avatar_id=aid, prepare_status="ready",
+                                 prepare_error="")
+            print(f"[commerce] 造型就绪 {oid} → avatar {aid}", flush=True)
+        else:
+            _patch_outfit_fields(
+                oid, avatar_id=aid, prepare_status="failed",
+                prepare_error="造型生成失败，请换一张正面全身、光线均匀的试穿照重试")
+            print(f"[commerce] 造型失败 {oid} status={st}", flush=True)
+    except Exception as e:  # noqa: BLE001
+        _patch_outfit_fields(
+            oid, prepare_status="failed",
+            prepare_error=f"生成失败：{type(e).__name__}: {str(e)[:80]}")
+        print(f"[commerce] prepare {oid} err: {e}", flush=True)
+    finally:
+        _OUTFIT_PREP_TASKS.pop(oid, None)
+
+
+def _kick_prepare_outfit(oid: str) -> None:
+    oid = (oid or "").strip()
+    if not oid:
+        return
+    old = _OUTFIT_PREP_TASKS.get(oid)
+    if old and not old.done():
+        return
+    _OUTFIT_PREP_TASKS[oid] = asyncio.create_task(_prepare_outfit_avatar(oid))
+
+
+def _new_outfit_id(existing: list[dict]) -> str:
+    used = {str(x.get("id") or "") for x in existing}
+    n = max([int(x.get("order") or 0) for x in existing] or [0]) + 1
+    for _ in range(200):
+        oid = f"outfit-{n:02d}-item"
+        if oid not in used:
+            return oid
+        n += 1
+    return f"outfit-{int(time.time())}"
+
+
+def _auto_dress_from_preview(preview: pathlib.Path, dress: pathlib.Path) -> None:
+    """从新素材预览生成换装图：裁掉头部（无人脸），保留整套服装轮廓。"""
+    from PIL import Image, ImageEnhance
+    im = Image.open(preview).convert("RGB")
+    w, h = im.size
+    # 约从下巴以下起裁，避免人脸；保留肩袖/斗篷等关键轮廓
+    top = int(h * 0.20)
+    crop = im.crop((int(w * 0.05), top, int(w * 0.95), h))
+    crop = ImageEnhance.Contrast(crop).enhance(1.05)
+    dress.parent.mkdir(parents=True, exist_ok=True)
+    crop.save(dress, quality=93, optimize=True)
+
+
+def _sync_commerce_to_refs(*names: str) -> None:
+    REFS_DIR.mkdir(parents=True, exist_ok=True)
+    for name in names:
+        p = _commerce_asset(name)
+        if not p:
+            continue
+        dest = REFS_DIR / p.name
+        if p.resolve() != dest.resolve():
+            shutil.copy2(p, dest)
+
+
+@app.get("/api/commerce/outfits")
+async def commerce_outfits():
+    """带货目录（含专场文案元数据；客户可在面板编辑，无需改代码）。"""
+    return _commerce_outfits_payload()
+
+
+class CommerceCatalogBody(BaseModel):
+    title: str | None = None
+    opening: str | None = None
+    closing: str | None = None
+    auto_start: bool | None = None
+    speech_rate: str | None = None
+    switch_wait_seconds: int | None = None
+    avatar_outfit_id: str | None = None
+    avatar_note: str | None = None
+
+
+@app.put("/api/commerce/catalog")
+async def commerce_catalog_update(body: CommerceCatalogBody):
+    """更新专场级配置：开场/收尾文案、语速、是否开播自动带货。"""
+    data = _load_commerce()
+    patch = body.model_dump(exclude_unset=True)
+    for k, v in patch.items():
+        if k == "switch_wait_seconds" and v is not None:
+            data[k] = max(12, min(30, int(v)))
+        elif k == "speech_rate" and v is not None:
+            s = str(v).strip() or "+32%"
+            if not s.startswith(("+", "-")):
+                s = f"+{s}"
+            if not s.endswith("%"):
+                s = f"{s}%"
+            data[k] = s
+        elif v is not None:
+            data[k] = v
+    _save_commerce(data)
+    return _commerce_outfits_payload(data)
+
+
+class CommerceOutfitUpsert(BaseModel):
+    name: str = ""
+    short: str = ""
+    order: int | None = None
+    intro: str = ""
+    on_body: str = ""
+    fabric_short: str = ""
+    fabric: str = ""
+    pitch: str = ""
+    user_text: str = ""
+    size_guide: str = ""
+    highlights: list[str] | None = None
+    aliases: list[str] | None = None
+    skip_if_avatar: bool | None = None
+
+
+@app.post("/api/commerce/outfits")
+async def commerce_outfit_create(body: CommerceOutfitUpsert):
+    """新增一套服装槽位（文案可先填，图后传）。"""
+    data = _load_commerce()
+    outfits = list(data.get("outfits") or [])
+    oid = _new_outfit_id(outfits)
+    order = body.order if body.order is not None else (max([int(x.get("order") or 0) for x in outfits] or [0]) + 1)
+    name = (body.name or body.short or f"服装{order}").strip()
+    short = (body.short or name)[:12]
+    aliases = body.aliases if body.aliases is not None else [str(order), short]
+    row = {
+        "id": oid,
+        "name": name,
+        "short": short,
+        "order": int(order),
+        "aliases": [str(a).strip() for a in aliases if str(a).strip()][:12],
+        "intro": (body.intro or "").strip(),
+        "on_body": (body.on_body or "").strip(),
+        "fabric_short": (body.fabric_short or "").strip(),
+        "fabric": (body.fabric or "").strip(),
+        "pitch": (body.pitch or "").strip(),
+        "user_text": (body.user_text or f"给数字人换上这套「{name}」，贴合身体不穿模。").strip()[:120],
+        "size_guide": (body.size_guide or "").strip(),
+        "highlights": [str(h).strip() for h in (body.highlights or []) if str(h).strip()][:8],
+        "ref_preview": f"{oid}.jpg",
+        "ref_dress": f"{oid}-dress.jpg",
+        "kind": "",
+        "skip_if_avatar": bool(body.skip_if_avatar) if body.skip_if_avatar is not None else False,
+        "source": "panel-upload",
+        "avatar_id": "",
+        "prepare_status": "none",
+        "prepare_error": "",
+    }
+    outfits.append(row)
+    data["outfits"] = outfits
+    _save_commerce(data)
+    return {"ok": True, "outfit": row, **_commerce_outfits_payload(data)}
+
+
+@app.put("/api/commerce/outfits/{outfit_id}")
+async def commerce_outfit_update(outfit_id: str, body: CommerceOutfitUpsert):
+    """更新单套服装文案（不改代码，面板可改）。"""
+    oid = (outfit_id or "").strip()
+    data = _load_commerce()
+    outfits = list(data.get("outfits") or [])
+    hit = next((x for x in outfits if str(x.get("id")) == oid), None)
+    if not hit:
+        raise err(404, f"目录里没有 {oid}")
+    patch = body.model_dump(exclude_unset=True)
+    for k, v in patch.items():
+        if k in ("highlights", "aliases") and v is not None:
+            hit[k] = [str(a).strip() for a in v if str(a).strip()][:12]
+        elif k == "order" and v is not None:
+            hit[k] = int(v)
+        elif k == "skip_if_avatar" and v is not None:
+            hit[k] = bool(v)
+        elif k in ("name", "short", "intro", "on_body", "fabric_short", "fabric",
+                   "pitch", "user_text", "size_guide") and v is not None:
+            hit[k] = str(v).strip()[:500] if k != "user_text" else str(v).strip()[:120]
+    # 若勾选「形象底图同款」，同步到专场配置
+    if hit.get("skip_if_avatar"):
+        data["avatar_outfit_id"] = oid
+    data["outfits"] = outfits
+    _save_commerce(data)
+    return {"ok": True, "outfit": hit, **_commerce_outfits_payload(data)}
+
+
+@app.delete("/api/commerce/outfits/{outfit_id}")
+async def commerce_outfit_delete(outfit_id: str):
+    """删除一套服装（素材文件一并清理）。"""
+    oid = (outfit_id or "").strip()
+    data = _load_commerce()
+    outfits = list(data.get("outfits") or [])
+    hit = next((x for x in outfits if str(x.get("id")) == oid), None)
+    if not hit:
+        raise err(404, f"目录里没有 {oid}")
+    for key in ("ref_preview", "ref_dress"):
+        name = str(hit.get(key) or "")
+        p = _commerce_asset(name)
+        if p and p.parent == COMMERCE_ASSETS:
+            try:
+                p.unlink()
+            except Exception:  # noqa: BLE001
+                pass
+        rp = REFS_DIR / pathlib.Path(name).name
+        if rp.is_file():
+            try:
+                rp.unlink()
+            except Exception:  # noqa: BLE001
+                pass
+    data["outfits"] = [x for x in outfits if str(x.get("id")) != oid]
+    if data.get("avatar_outfit_id") == oid:
+        data["avatar_outfit_id"] = ""
+    _save_commerce(data)
+    return _commerce_outfits_payload(data)
+
+
+@app.post("/api/commerce/outfits/{outfit_id}/images")
+async def commerce_outfit_images(
+    outfit_id: str,
+    preview: UploadFile | None = File(None),
+    dress: UploadFile | None = File(None),
+    auto_crop_dress: str = Form("0"),
+):
+    """上传试穿全身照 → 自动建形象。默认不裁头（小白稳路径用 switch_avatar）。"""
+    oid = (outfit_id or "").strip()
+    data = _load_commerce()
+    outfits = list(data.get("outfits") or [])
+    hit = next((x for x in outfits if str(x.get("id")) == oid), None)
+    if not hit:
+        raise err(404, f"目录里没有 {oid}")
+    if not preview and not dress:
+        raise err(400, "请上传正面全身试穿照")
+    COMMERCE_ASSETS.mkdir(parents=True, exist_ok=True)
+
+    async def _save_img(uf: UploadFile, dest_name: str) -> str:
+        raw = await uf.read()
+        if not raw:
+            raise err(400, f"{uf.filename or dest_name} 空文件")
+        if len(raw) > 12 * 1024 * 1024:
+            raise err(400, "图片过大（>12MB）")
+        ctype = (uf.content_type or "").lower()
+        if ctype and not ctype.startswith("image/"):
+            raise err(400, "只支持图片文件")
+        ext = pathlib.Path(dest_name).suffix.lower() or ".jpg"
+        if ext not in (".jpg", ".jpeg", ".png", ".webp"):
+            ext = ".jpg"
+            dest_name = pathlib.Path(dest_name).stem + ext
+        dest = COMMERCE_ASSETS / dest_name
+        # 统一存 jpg，便于预览
+        try:
+            from PIL import Image
+            import io
+            im = Image.open(io.BytesIO(raw)).convert("RGB")
+            dest = COMMERCE_ASSETS / (pathlib.Path(dest_name).stem + ".jpg")
+            im.save(dest, quality=92, optimize=True)
+        except Exception:  # noqa: BLE001
+            dest.write_bytes(raw)
+        return dest.name
+
+    preview_name = str(hit.get("ref_preview") or f"{oid}.jpg")
+    dress_name = str(hit.get("ref_dress") or f"{oid}-dress.jpg")
+    if preview is not None:
+        preview_name = await _save_img(preview, preview_name)
+        hit["ref_preview"] = preview_name
+    if dress is not None:
+        dress_name = await _save_img(dress, dress_name)
+        hit["ref_dress"] = dress_name
+    elif preview is not None and str(auto_crop_dress or "1") not in ("0", "false", "False"):
+        # 自动从预览裁换装图
+        src = COMMERCE_ASSETS / preview_name
+        dress_path = COMMERCE_ASSETS / (pathlib.Path(preview_name).stem + "-dress.jpg"
+                                        if not preview_name.endswith("-dress.jpg")
+                                        else preview_name)
+        # 规范为 {oid}-dress.jpg
+        dress_path = COMMERCE_ASSETS / f"{oid}-dress.jpg"
+        try:
+            _auto_dress_from_preview(src, dress_path)
+            hit["ref_dress"] = dress_path.name
+            dress_name = dress_path.name
+        except Exception as e:  # noqa: BLE001
+            raise err(500, f"自动裁换装图失败: {e}") from e
+
+    data["outfits"] = outfits
+    _save_commerce(data)
+    _sync_commerce_to_refs(hit.get("ref_preview") or "", hit.get("ref_dress") or "")
+    # 小白模式：上传试穿照后自动建形象（可直播）
+    if preview is not None:
+        hit["prepare_status"] = "preparing"
+        hit["prepare_error"] = ""
+        hit["avatar_id"] = ""
+        data["outfits"] = outfits
+        _save_commerce(data)
+        _kick_prepare_outfit(oid)
+    return {"ok": True, "outfit": hit, **_commerce_outfits_payload(data)}
+
+
+@app.post("/api/commerce/outfits/{outfit_id}/prepare")
+async def commerce_outfit_prepare(outfit_id: str):
+    """重试生成造型（小白：换张图或点重试）。"""
+    oid = (outfit_id or "").strip()
+    data = _load_commerce()
+    hit = next((x for x in (data.get("outfits") or []) if str(x.get("id")) == oid), None)
+    if not hit:
+        raise err(404, f"目录里没有 {oid}")
+    if not _commerce_asset(str(hit.get("ref_preview") or "")):
+        raise err(400, "请先上传正面全身试穿照")
+    _patch_outfit_fields(oid, prepare_status="preparing", prepare_error="", avatar_id="")
+    _kick_prepare_outfit(oid)
+    return {"ok": True, **_commerce_outfits_payload()}
+
+
+@app.get("/api/commerce/script")
+async def commerce_script():
+    """带货口播稿原文(给口播工作台一键填入)。"""
+    p = ROOT / "koubo" / "scripts" / "outfit-showcase.txt"
+    if not p.is_file():
+        raise err(404, "口播稿不存在: koubo/scripts/outfit-showcase.txt")
+    return {"ok": True, "name": p.name, "text": p.read_text(encoding="utf-8")}
+
+
+@app.get("/api/commerce/assets/{name}")
+async def commerce_asset(name: str):
+    """带货参考图预览(assets/commerce 或 refs/)。"""
+    p = _commerce_asset(name)
+    if not p:
+        raise err(404, f"找不到素材: {name}")
+    return FileResponse(p)
+
+
+async def _ensure_ref_from_commerce(name: str) -> str:
+    """把 commerce 素材同步到 refs/, 返回可给 /api/prompt 用的 ref_name。"""
+    safe = pathlib.Path(name).name
+    p = _commerce_asset(safe)
+    if not p:
+        raise err(404, f"带货素材不存在: {safe}")
+    REFS_DIR.mkdir(parents=True, exist_ok=True)
+    dest = REFS_DIR / safe
+    if p.resolve() != dest.resolve():
+        shutil.copy2(p, dest)
+    return safe
+
+
+class CommerceDressBody(BaseModel):
+    outfit_id: str = ""
+
+
+@app.post("/api/commerce/dress")
+async def commerce_dress(body: CommerceDressBody):
+    """一键试穿：只用整图形象切换（switch_avatar），不裁头、不走参考图换装。"""
+    oid = (body.outfit_id or "").strip()
+    if not oid:
+        raise err(400, "需要 outfit_id")
+    data = _load_commerce()
+    hit = next((x for x in (data.get("outfits") or []) if str(x.get("id")) == oid), None)
+    if not hit:
+        raise err(404, f"目录里没有 {oid}")
+    aid = str(hit.get("avatar_id") or "").strip()
+    ready = str(hit.get("prepare_status") or "").lower() == "ready" and bool(aid)
+    if not ready:
+        # 有图就自动再生成；没有图让用户上传
+        if _commerce_asset(str(hit.get("ref_preview") or "")):
+            _kick_prepare_outfit(oid)
+            raise err(409, "造型还在生成中，请等卡片变成「可直播」再试穿")
+        raise err(400, "请先上传正面全身试穿照，等变成「可直播」再试穿")
+    # 与开播底图同一形象 → 画面不会变（不是渲染慢）
+    conf_aid = str((appconf.load().get("avatar") or {}).get("avatar_id") or "").strip()
+    last = (engine.prompt_state() or {})
+    # 专场导演记住的当前形象
+    com = getattr(engine, "commerce", None)
+    cur = str(getattr(com, "_current_avatar_id", "") or conf_aid)
+    if aid and cur and aid == cur:
+        return {
+            "ok": True, "skipped": True, "mode": "same_avatar",
+            "outfit_id": oid, "name": hit.get("name"), "avatar_id": aid,
+            "message": "当前画面已是这套形象，请点另一套（例如紫色雕塑）才能看出换装",
+        }
+    try:
+        out = await engine.switch_outfit_avatar(
+            avatar_id=aid, holder="manual", settle_s=6.0)
+        if com is not None:
+            try:
+                com._current_avatar_id = aid
+            except Exception:  # noqa: BLE001
+                pass
+        return {
+            **out,
+            "outfit_id": oid,
+            "name": hit.get("name"),
+            "mode": "switch_avatar",
+            "status_label": "可直播",
+            "from_avatar_id": cur,
+            "to_avatar_id": aid,
+        }
+    except RuntimeError as e:
+        msg = str(e)
+        raise err(409 if ("占用" in msg or "忙" in msg) else 502, msg) from e
 
 
 @app.get("/api/avatars")
