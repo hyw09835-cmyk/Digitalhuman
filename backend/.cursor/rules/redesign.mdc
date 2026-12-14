@@ -1,0 +1,5 @@
+---
+description: UI redesign / layout polish for stage and product surfaces
+globs: ["stage/**", "**/*.html", "**/*.css"]
+---
+Before changing stage or product UI, read `.cursor/skills/redesign-existing-projects/SKILL.md` and follow its audit → fix priority. Prefer the **Project override** section for companion palette, Phosphor icons, and left-edge video capture constraints.

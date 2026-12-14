@@ -1,0 +1,213 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>小鱼 · 控制台</title>
+  <link rel="stylesheet" href="/assets/app.css">
+</head>
+<body>
+  <div class="wrap">
+    <div class="topbar">
+      <div class="brand" style="margin:0">
+        <div class="brand-mark">鱼</div>
+        <div>
+          <h1>小鱼直播控制台</h1>
+          <p id="hello">加载中…</p>
+        </div>
+      </div>
+      <div class="actions" style="margin:0">
+        <button class="btn" id="btnStage">进入直播台</button>
+        <button class="btn ghost" id="btnLogout">退出</button>
+      </div>
+    </div>
+
+    <div class="card" style="margin-bottom:16px">
+      <h2>账户余额</h2>
+      <p class="cap">直播按秒扣积分（约 1 积分/秒）。无需填写 Vidu / LLM 密钥，购买套餐即可开播。开播至少需 60 积分。</p>
+      <div class="bal"><b id="balance">—</b><span>积分</span></div>
+      <p class="muted" id="bridgeHint" style="margin-top:12px">正在检测直播桥…</p>
+    </div>
+
+    <div class="card" style="margin-bottom:16px">
+      <h2>购买套餐（模拟支付）</h2>
+      <p class="cap">选择套餐 → 创建订单 → 模拟支付到账。演示环境不会产生真实扣款。</p>
+      <div class="grid" id="pkgGrid"></div>
+      <div class="actions">
+        <button class="btn" id="btnCreate" disabled>创建订单</button>
+        <button class="btn ok" id="btnPay" disabled>模拟支付</button>
+      </div>
+      <div class="msg" id="payMsg"></div>
+      <p class="muted" id="orderInfo"></p>
+    </div>
+
+    <div class="row" style="align-items:stretch">
+      <div class="card" style="flex:1;min-width:280px">
+        <h2>近期流水</h2>
+        <p class="cap">最近 50 条账户变动</p>
+        <div style="overflow:auto">
+          <table class="table">
+            <thead><tr><th>时间</th><th>类型</th><th>变动</th><th>余额</th><th>备注</th></tr></thead>
+            <tbody id="ledgerBody"><tr><td colspan="5" class="muted">加载中…</td></tr></tbody>
+          </table>
+        </div>
+      </div>
+      <div class="card" style="flex:1;min-width:280px">
+        <h2>充值订单</h2>
+        <p class="cap">最近 30 笔</p>
+        <div style="overflow:auto">
+          <table class="table">
+            <thead><tr><th>订单号</th><th>积分</th><th>金额</th><th>状态</th></tr></thead>
+            <tbody id="orderBody"><tr><td colspan="4" class="muted">加载中…</td></tr></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script src="/assets/app.js"></script>
+  <script>
+    const { api, requireAuth, setToken, $, setMsg, loadStageURL, openStage } = XYConsole;
+    if (!requireAuth()) throw new Error("auth");
+
+    let stageURL = "http://127.0.0.1:8795/stage";
+    let selected = null;
+    let pendingOrder = null;
+
+    function fmtTime(s) {
+      if (!s) return "—";
+      const d = new Date(s);
+      if (isNaN(d.getTime())) return String(s).slice(0, 19).replace("T", " ");
+      const p = (n) => String(n).padStart(2, "0");
+      return d.getFullYear() + "-" + p(d.getMonth() + 1) + "-" + p(d.getDate()) + " " + p(d.getHours()) + ":" + p(d.getMinutes());
+    }
+    function kindLabel(k) {
+      return ({ recharge: "充值", bonus: "赠送", spend: "消耗", adjust: "调整" })[k] || k;
+    }
+    function statusLabel(s) {
+      return ({ pending: "待支付", paid: "已支付", cancelled: "已取消" })[s] || s;
+    }
+
+    async function refreshMe() {
+      const d = await api("/api/auth/me");
+      const u = d.user;
+      $("hello").textContent = (u.display_name || u.username) + " · @" + u.username;
+      $("balance").textContent = String(u.balance);
+    }
+    async function refreshLedger() {
+      const d = await api("/api/wallet/ledger");
+      const body = $("ledgerBody");
+      body.replaceChildren();
+      const items = d.items || [];
+      if (!items.length) {
+        body.innerHTML = '<tr><td colspan="5" class="muted">暂无流水</td></tr>';
+        return;
+      }
+      for (const it of items) {
+        const tr = document.createElement("tr");
+        tr.innerHTML = "<td>" + fmtTime(it.created_at) + "</td><td>" + kindLabel(it.kind) +
+          "</td><td>" + (it.amount > 0 ? "+" : "") + it.amount + "</td><td>" + it.balance +
+          "</td><td>" + (it.remark || "") + "</td>";
+        body.appendChild(tr);
+      }
+    }
+    async function refreshOrders() {
+      const d = await api("/api/wallet/orders");
+      const body = $("orderBody");
+      body.replaceChildren();
+      const items = d.items || [];
+      if (!items.length) {
+        body.innerHTML = '<tr><td colspan="4" class="muted">暂无订单</td></tr>';
+        return;
+      }
+      for (const it of items) {
+        const tr = document.createElement("tr");
+        tr.innerHTML = "<td>" + it.order_no + "</td><td>" + it.amount +
+          "</td><td>¥" + (it.pay_cents / 100).toFixed(2) + "</td><td>" + statusLabel(it.status) + "</td>";
+        body.appendChild(tr);
+      }
+    }
+
+    async function loadPackages() {
+      const d = await api("/api/wallet/packages");
+      const grid = $("pkgGrid");
+      grid.replaceChildren();
+      for (const p of (d.packages || [])) {
+        const el = document.createElement("div");
+        el.className = "pkg";
+        el.innerHTML = '<div class="n">' + p.credits + ' 积分</div><div class="p">¥' +
+          Number(p.pay_yuan).toFixed(2) + '</div><div class="t">' + p.label + "</div>";
+        el.onclick = () => {
+          selected = p.credits;
+          [...grid.children].forEach((c) => c.classList.remove("on"));
+          el.classList.add("on");
+          $("btnCreate").disabled = false;
+          setMsg($("payMsg"), "");
+        };
+        grid.appendChild(el);
+      }
+    }
+
+    $("btnCreate").onclick = async () => {
+      if (!selected) return;
+      setMsg($("payMsg"), "创建订单中…");
+      try {
+        const d = await api("/api/wallet/recharge", {
+          method: "POST",
+          body: JSON.stringify({ amount: selected })
+        });
+        pendingOrder = d.order;
+        $("btnPay").disabled = false;
+        $("orderInfo").textContent = "订单 " + pendingOrder.order_no + " · 应付 ¥" +
+          Number(pendingOrder.pay_yuan).toFixed(2) + " · " + (pendingOrder.hint || "");
+        setMsg($("payMsg"), "订单已创建，请模拟支付", "ok");
+        await refreshOrders();
+      } catch (err) {
+        setMsg($("payMsg"), err.message || "创建失败", "err");
+      }
+    };
+
+    $("btnPay").onclick = async () => {
+      if (!pendingOrder) return;
+      setMsg($("payMsg"), "模拟支付中…");
+      try {
+        const d = await api("/api/wallet/mock-pay", {
+          method: "POST",
+          body: JSON.stringify({ order_no: pendingOrder.order_no })
+        });
+        setMsg($("payMsg"), d.message || "到账成功", "ok");
+        $("balance").textContent = String(d.balance);
+        pendingOrder = null;
+        $("btnPay").disabled = true;
+        $("orderInfo").textContent = "";
+        await Promise.all([refreshMe(), refreshLedger(), refreshOrders()]);
+      } catch (err) {
+        setMsg($("payMsg"), err.message || "支付失败", "err");
+      }
+    };
+
+    $("btnStage").onclick = () => openStage(stageURL);
+    $("btnLogout").onclick = () => { setToken(""); location.href = "/"; };
+
+    (async () => {
+      try {
+        const health = await api("/api/health");
+        stageURL = (health && health.stage_url) || "/stage";
+        const hint = $("bridgeHint");
+        if (hint) {
+          if (health && health.bridge_ok) {
+            hint.textContent = "直播桥已连接 · 可进入直播台（同源 /stage）";
+            hint.style.color = "var(--ok)";
+          } else {
+            hint.textContent = "直播桥未连接：请先启动 Python 桥（默认 :8795）";
+            hint.style.color = "var(--warn)";
+          }
+        }
+        await Promise.all([refreshMe(), loadPackages(), refreshLedger(), refreshOrders()]);
+      } catch (err) {
+        setMsg($("payMsg"), err.message || "加载失败", "err");
+      }
+    })();
+  </script>
+</body>
+</html>

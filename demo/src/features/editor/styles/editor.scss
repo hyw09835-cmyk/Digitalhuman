@@ -1,0 +1,338 @@
+.screenplay-page {
+  width: min(720px, 100%);
+  min-height: 920px;
+  margin: 0 auto;
+  background-color: #f4f4f2;
+  background-image: url('/paper-bg.jpg');
+  background-size: cover;
+  background-repeat: no-repeat;
+  background-position: center;
+  border: 1px solid #ddd;
+  border-radius: 2px;
+  box-shadow: var(--shadow-paper);
+  padding: 64px 72px 96px;
+}
+
+.screenplay-page.is-paginated {
+  background-image:
+    repeating-linear-gradient(
+      to bottom,
+      transparent 0,
+      transparent 1049px,
+      rgba(0, 0, 0, 0.06) 1049px,
+      rgba(0, 0, 0, 0.06) 1050px
+    ),
+    url('/paper-bg.jpg');
+  background-size: auto, cover;
+  background-repeat: no-repeat, no-repeat;
+  background-position: center, center;
+}
+
+.screenplay-page.is-performance {
+  padding: 48px 56px 72px;
+
+  .ProseMirror {
+    font-size: 14.5px;
+    line-height: 1.45;
+  }
+
+  .sp-block {
+    margin-bottom: 0.42em;
+  }
+
+  .sp-scene_heading {
+    margin-top: 1.1em;
+  }
+}
+
+.screenplay-editor {
+  .ProseMirror {
+    min-height: 720px;
+    outline: none;
+    font-family: var(--font-script);
+    font-size: 15.5px;
+    line-height: 1.65;
+    color: #1a1a1a;
+  }
+
+  .ProseMirror p.is-editor-empty:first-child::before,
+  .ProseMirror .is-empty::before {
+    color: #b5b5b5;
+    content: attr(data-placeholder);
+    float: left;
+    height: 0;
+    pointer-events: none;
+    font-family: var(--font-ui);
+    font-size: 14px;
+  }
+
+  .ProseMirror ::selection {
+    background: rgba(0, 0, 0, 0.12);
+  }
+
+  .sp-block {
+    margin: 0 0 0.55em;
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+}
+
+/*
+ * Per-element layout — Trelby / Final Draft style (Hollywood baseline).
+ * Indent/width expressed in % of page content width ≈ US Letter script margins.
+ */
+.format-hollywood {
+  .sp-scene_heading {
+    font-weight: 700;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+    margin-top: 1.75em;
+    margin-bottom: 0.85em;
+    width: 100%;
+  }
+
+  .sp-action {
+    width: 100%;
+    margin-bottom: 0.85em;
+  }
+
+  .sp-character {
+    margin: 1.2em auto 0.1em;
+    width: 48%;
+    max-width: 280px;
+    text-align: center;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+  }
+
+  .sp-parenthetical {
+    margin: 0 auto 0.1em;
+    width: 42%;
+    max-width: 240px;
+    text-align: center;
+    color: #444;
+    font-size: 0.92em;
+  }
+
+  .sp-dialogue {
+    margin: 0 auto 0.75em;
+    width: 58%;
+    max-width: 360px;
+    line-height: 1.55;
+  }
+
+  .sp-transition {
+    text-align: right;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    margin: 1.15em 0 0.4em;
+    color: #333;
+    font-weight: 600;
+  }
+
+  .sp-note {
+    color: #6a6a6a;
+    font-style: italic;
+    border-left: 3px solid #d0d0d0;
+    padding-left: 10px;
+    font-family: var(--font-ui);
+    font-size: 0.92em;
+  }
+
+  .sp-subtitle {
+    text-align: center;
+    color: #444;
+    letter-spacing: 0.08em;
+    margin: 1em auto;
+    width: 70%;
+    border-top: 1px solid rgba(0, 0, 0, 0.08);
+    border-bottom: 1px solid rgba(0, 0, 0, 0.08);
+    padding: 6px 0;
+  }
+}
+
+/* Asian / 中文剧本：左对齐 + Laper 装饰符号（△ 动作 / └ 对白） */
+.format-asian {
+  .ProseMirror {
+    counter-reset: scene;
+  }
+
+  .sp-scene_heading {
+    font-weight: 700;
+    letter-spacing: 0;
+    text-transform: none;
+    margin-top: 1.6em;
+    margin-bottom: 0.25em;
+    width: 100%;
+    counter-increment: scene;
+  }
+
+  .sp-scene_heading::before {
+    content: counter(scene) '. ';
+    font-weight: 700;
+    color: #111;
+    pointer-events: none;
+    user-select: none;
+  }
+
+  .sp-action {
+    width: 100%;
+    margin-bottom: 0.75em;
+    padding-left: 1.4em;
+    position: relative;
+  }
+
+  /* Decorative only — not part of exported text */
+  .sp-action::before {
+    content: '△';
+    position: absolute;
+    left: 0;
+    top: 0.05em;
+    color: #9a9a9a;
+    font-size: 0.82em;
+    line-height: inherit;
+    pointer-events: none;
+    user-select: none;
+  }
+
+  .sp-character {
+    width: 100%;
+    max-width: none;
+    text-align: left;
+    text-transform: none;
+    font-weight: 700;
+    letter-spacing: 0;
+    margin: 1em 0 0.1em;
+  }
+
+  .sp-character:not(.is-empty)::after {
+    content: '：';
+    font-weight: 700;
+  }
+
+  .sp-parenthetical {
+    width: 100%;
+    max-width: none;
+    text-align: left;
+    padding-left: 1.4em;
+    margin: 0 0 0.1em;
+    color: #555;
+    font-size: 0.95em;
+  }
+
+  /* └ must only decorate dialogue lines */
+  .sp-dialogue {
+    width: 100%;
+    max-width: none;
+    text-align: left;
+    padding-left: 1.4em;
+    margin: 0 0 0.7em;
+    line-height: 1.6;
+    position: relative;
+  }
+
+  .sp-dialogue::before {
+    content: '└';
+    position: absolute;
+    left: 0;
+    top: 0;
+    color: #888;
+    font-size: 1em;
+    font-weight: 500;
+    line-height: inherit;
+    pointer-events: none;
+    user-select: none;
+  }
+
+  .sp-transition {
+    text-align: left;
+    text-transform: none;
+    letter-spacing: 0;
+    margin: 1em 0 0.35em;
+    font-weight: 600;
+    color: #333;
+  }
+
+  .sp-note {
+    color: #6a6a6a;
+    font-style: italic;
+    border-left: 3px solid #d0d0d0;
+    padding-left: 10px;
+    font-family: var(--font-ui);
+    font-size: 0.92em;
+  }
+
+  .sp-subtitle {
+    text-align: left;
+    padding-left: 2em;
+    color: #555;
+    letter-spacing: 0.02em;
+    margin: 0.85em 0;
+    border: none;
+  }
+}
+
+/* Laper-style cast line under scene headings */
+.sp-scene-cast {
+  font-family: var(--font-ui);
+  font-size: 12.5px;
+  color: #888;
+  margin: 0 0 0.85em;
+  line-height: 1.45;
+  user-select: none;
+  pointer-events: none;
+}
+
+.format-hollywood .sp-scene-cast {
+  text-align: left;
+  opacity: 0.85;
+}
+
+/* AI progressive fill */
+.screenplay-page.is-streaming {
+  outline: 1px solid rgba(0, 0, 0, 0.06);
+}
+
+.screenplay-editor .ProseMirror > .is-revealing,
+.screenplay-editor .ProseMirror > p.is-revealing {
+  animation: script-block-reveal 0.42s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+@keyframes script-block-reveal {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+    filter: blur(2px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+    filter: blur(0);
+  }
+}
+
+.screenplay-page.is-streaming::after {
+  content: '';
+  position: sticky;
+  display: block;
+  bottom: 24px;
+  width: 8px;
+  height: 8px;
+  margin: 12px auto 0;
+  border-radius: 50%;
+  background: #111;
+  animation: stream-pulse 1s ease infinite;
+}
+
+@keyframes stream-pulse {
+  0%,
+  100% {
+    opacity: 0.25;
+    transform: scale(0.85);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
