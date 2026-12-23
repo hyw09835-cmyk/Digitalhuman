@@ -33,7 +33,13 @@ cd console/server
 # 或：CGO_ENABLED=1 go run ./cmd/server
 ```
 
-或双击根目录：`启动-控制台.command` / `启动-全链路.command`。
+或**双击**根目录脚本（给小白用，不用敲命令）：
+
+| 脚本 | 系统 | 作用 |
+|------|------|------|
+| `启动-全链路.command` / `启动-全链路.cmd` | Mac / Windows | 直播桥 + 控制台 + 弹幕采集 |
+| `启动-弹幕采集.command` / `启动-弹幕采集.cmd` | Mac / Windows | 只开采集（桥已在跑时用） |
+| `启动-控制台.command` | Mac | 只开控制台 |
 
 默认账号：`admin` / `admin123`（初始赠送 1000 积分）。
 
@@ -48,8 +54,22 @@ cd console/server
 | `CONSOLE_FRONTEND` | 自动探测 `../frontend` | 静态前端 |
 | `CONSOLE_JWT_SECRET` | 开发默认值 | 生产务必更换 |
 
-## 弹幕
+## 线上部署
+
+从买云服务器、域名 HTTPS、Nginx、systemd 到冒烟检查，见根目录 [`DEPLOY.md`](DEPLOY.md)；配套配置在 [`deploy/`](deploy/)。
+
+## 弹幕（小白）
+
+1. 双击 **`启动-弹幕采集`**（或用 **`启动-全链路`** 一次全开）
+2. 在直播台设置里填房间号并保存；改房间后**再双击一次**采集脚本（或关掉采集窗口重开）
+3. 脚本会自动：建 `.venv`、装依赖、把 `tts.output` 设为转发数字人桥（`dh`）
+
+抖音还需自行把 [douyinLive](https://github.com/jwwsjlm/douyinLive/releases) 对应系统的二进制放到 `danmaku/bin/`（Mac：`douyinLive`，Windows：`douyinLive.exe`）。B站 / YouTube 不需要。
+
+进阶（命令行）仍可用：
 
 ```bash
+danmaku/.venv/bin/python danmaku/reader.py
+# 或仅抖音转发：
 backend/.venv/bin/python danmaku/douyin_relay.py --room <房间号> --verbose
 ```
