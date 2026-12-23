@@ -158,7 +158,8 @@ button.ghost{background:transparent; border-color:transparent; box-shadow:none}
 /* 2026-10-17 用户要求: 数字人容器**左侧与屏幕左边缘完全贴合**(直播时截取的就是这块,
    原来 #main 左侧 16px 留白 + 容器 1px 边框 + 14px 圆角 → 截出来左边有一条黑边)。
    处理: 左侧 padding 归零 + 去掉容器左边框与左侧圆角; 右侧/上下保持原样。 */
-#main{flex:1; display:flex; min-height:0; padding:12px 16px 12px 0; gap:16px; --rightW:440px; --paneGap:16px}
+/* 直播取景：画面区占主视觉（约七成），侧栏收窄，接近带货中景构图占比 */
+#main{flex:1; display:flex; min-height:0; padding:12px 16px 12px 0; gap:12px; --rightW:300px; --paneGap:12px}
 #videoWrap{flex:1 1 auto; display:flex; align-items:center; justify-content:center; min-width:0;
   background:var(--panel2); border:1px solid var(--line); border-left:0; border-radius:0 14px 14px 0;
   position:relative; overflow:hidden}
@@ -1058,7 +1059,7 @@ body{
 button.iconish{min-height:34px; padding:6px 11px; border-radius:var(--r-sm)}
 button.icon-only{width:34px; min-width:34px; min-height:34px; border-radius:var(--r-sm)}
 
-#main{padding:10px 12px 10px 0; gap:var(--paneGap, 16px); --rightW:440px; align-items:stretch}
+#main{padding:10px 12px 10px 0; gap:var(--paneGap, 12px); --rightW:300px; align-items:stretch}
 #videoWrap{
   border-radius:0 var(--r) var(--r) 0;
   border:1px solid var(--line);
@@ -1217,7 +1218,7 @@ button.icon-only{
   width:38px; min-width:38px; padding:0; justify-content:center;
 }
 /* dock layout defined above — keep brand/icon helpers only */
-#main{--rightW:440px; --paneGap:16px; padding:10px 12px 10px 0; gap:var(--paneGap); align-items:stretch}
+#main{--rightW:300px; --paneGap:12px; padding:10px 12px 10px 0; gap:var(--paneGap); align-items:stretch}
 #rightPanel{border-radius:12px; margin:0; flex:0 0 var(--rightW)}
 #videoWrap{border-radius:0 12px 12px 0; margin-right:0}
 /* drawer density + aligned form + button chips */
@@ -1343,6 +1344,15 @@ button.icon-only{
   color:#ffc4ce !important;
 }
 #drawer .chk-row{min-height:var(--ctrl-h); height:var(--ctrl-h)}
+/* 直播语言 中文|EN */
+.lang-seg{display:inline-flex; border:1px solid var(--line); border-radius:10px; overflow:hidden;
+  height:var(--ctrl-h, 36px); background:rgba(255,255,255,.03)}
+.lang-btn{background:transparent; border:0; color:var(--dim); padding:0 14px; cursor:pointer;
+  font:12.5px/1 Outfit,"Segoe UI","PingFang SC",sans-serif}
+.lang-btn.on{background:rgba(216,46,77,.2); color:var(--txt); font-weight:600}
+.lang-btn:not(.on):hover{color:var(--txt); background:rgba(255,255,255,.05)}
+#langPill{cursor:pointer; user-select:none}
+#langPill .lab{font-variant:normal; letter-spacing:.02em}
 #drawer .credits-val{min-height:var(--ctrl-h); display:inline-flex; align-items:center}
 #mask{
   display:flex; flex-direction:column; align-items:center; gap:10px;
@@ -1386,6 +1396,7 @@ button.icon-only{
     </div>
     <span class="sp"></span>
     <div class="toggle-cluster">
+      <span class="pill" id="langPill" title="直播语言 / Live language（下一条回复生效）"><i class="ph ph-translate"></i><span class="lab">中文</span></span>
       <span class="pill" id="fxPill" style="cursor:pointer" title="显示/隐藏动作提示"><i class="ph ph-film-strip"></i><span class="lab">提示 关</span></span>
       <span class="pill" id="statsPill" style="cursor:pointer" title="显示/隐藏本场数据"><i class="ph ph-chart-bar"></i><span class="lab">数据 关</span></span>
     </div>
@@ -1630,7 +1641,7 @@ button.icon-only{
           <button id="btnCmSaveMeta" class="ghost iconish"><i class="ph ph-floppy-disk"></i><span class="lab">保存专场文案</span></button>
           <button id="btnCmAdd" class="ghost iconish"><i class="ph ph-plus"></i><span class="lab">新增服装</span></button>
         </div>
-        <div class="cmHint">上传正面全身试穿照 → 等「可直播」→ 试穿。系统用整张图生成新形象再切换，不裁头、不拼衣服。</div>
+        <div class="cmHint">默认「只换衣」：裁掉头的服装参考图挂上，人不换、背景尽量不动；失败再降级切形象。</div>
       </div>
       <div class="cmBlock">
         <label class="cmLabel">服装列表 · 上传试穿照 · 可直播后再试穿</label>
@@ -1726,7 +1737,7 @@ button.icon-only{
       <div class="row"><label>模型</label>
         <select id="s_model">
           <option value="vidu-s2">S2</option>
-          <option value="vidu-s3">S3</option>
+          <option value="vidu-s3" selected>S3</option>
         </select></div>
       <div class="row"><label>形象</label>
         <input type="file" id="s_img" class="file-native" accept=".png,.jpg,.jpeg,.webp">
@@ -1749,6 +1760,14 @@ button.icon-only{
         <span class="hint" style="margin:0" id="s_bgHint">开=开播/换装自动挂景；关=不挂景，直播中点应用可立刻卸掉。</span>
       </div>
       <div class="row row-tools"><label>开场</label><input type="text" id="s_greeting" placeholder="开播先说这句（可空）"></div>
+      <div class="row row-tools">
+        <label>语言</label>
+        <div class="lang-seg" id="s_reply_lang" role="group" aria-label="直播语言 Live language">
+          <button type="button" class="lang-btn on" data-lang="zh">中文</button>
+          <button type="button" class="lang-btn" data-lang="en">EN</button>
+        </div>
+        <span class="field-hint">数字人回复语言 · 下一条生效</span>
+      </div>
       <div class="row row-tools">
         <label>闲置</label>
         <input type="number" id="s_idle" class="field-sm" min="1" step="1">
@@ -1841,7 +1860,7 @@ button.icon-only{
         <label>场次</label>
         <input type="text" id="s_yt_video" placeholder="可选，锁定 video_id" autocomplete="off">
       </div>
-      <p class="hint-note">保存后写入弹幕配置。抖音/B 站填房间号；YouTube 填频道（或锁定场次）。改房间后需重启弹幕采集。</p>
+      <p class="hint-note">保存后写入弹幕配置。抖音/B 站填房间号；YouTube 填频道（或锁定场次）。改房间后请再双击仓库根目录「启动-弹幕采集」（Mac / Windows 均可），不要用命令行。</p>
     </div>
 
     <div class="sect"><h3>弹幕</h3>
@@ -3838,7 +3857,9 @@ async function commerceLoad(){
     const bDress = document.createElement("button");
     bDress.type = "button"; bDress.className = "primary"; bDress.textContent = "试穿";
     bDress.disabled = !it.can_dress;
-    bDress.title = it.live_ready ? "用试穿形象切换（推荐）" : (it.can_dress ? "降级参考图试穿" : "请先上传并等可直播");
+    bDress.title = it.can_dress
+      ? (it.dress_ready ? "只换衣试穿（推荐）" : "切整形象试穿")
+      : "请先上传试穿照";
     bDress.addEventListener("click", e=>{ e.stopPropagation(); commerceDress(it); });
     const bEdit = document.createElement("button");
     bEdit.type = "button"; bEdit.className = "ghost"; bEdit.textContent = "改名";
@@ -4006,7 +4027,9 @@ async function commerceDress(it){
       return;
     }
     const mode = (out && out.mode) || "";
-    if ($("showState")) $("showState").textContent = `当前 · ${it.short || it.name}` + (mode === "switch_avatar" ? "（已切形象）" : "");
+    if ($("showState")) $("showState").textContent = `当前 · ${it.short || it.name}` + (
+      mode === "garment" ? "（只换衣）" : (mode === "switch_avatar" ? "（已切形象）" : "")
+    );
     toast(`已切换到「${it.short || it.name}」`);
     refPickShow("/api/commerce/assets/" + encodeURIComponent(it.ref_preview || it.ref_dress || ""),
       `${it.name}`);
@@ -4319,6 +4342,7 @@ async function refreshVoices(){
       if (v.name === d.current) o.selected = true;
       sel.appendChild(o);
     }
+    if (typeof window.syncUiSelect === "function") window.syncUiSelect(sel);
   }catch(e){ toast("音色列表失败: " + (e.message||e), true); }
 }
 $("btnVoiceRefresh").addEventListener("click", refreshVoices);
@@ -4468,6 +4492,7 @@ async function loadPersonas(){
         ? `（当前人设：${cur.name} · 这行文字是旧的全局备用字段，重启桥后这里会显示人设内容）`
         : "（未选人设 → 用这个全局字段）";
     }
+    if (typeof window.syncUiSelect === "function") window.syncUiSelect(sel);
   }catch(e){ toast("人设列表加载失败: " + (e.message || e), true); }
 }
 
@@ -4501,6 +4526,54 @@ $("btnPersonaSave") && $("btnPersonaSave").addEventListener("click", async ()=>{
 
 $("s_prevtxt") && $("s_prevtxt").addEventListener("input", (e)=>{ delete e.target.dataset.auto; });
 
+/* ── 直播语言 zh|en（LLM 回复 + edge 默认音色跟随） ── */
+let replyLang = "zh";
+function normalizeReplyLang(v){
+  const s = String(v || "zh").trim().toLowerCase();
+  return (s === "en") ? "en" : "zh";
+}
+function syncReplyLangUi(lang){
+  replyLang = normalizeReplyLang(lang);
+  const seg = $("s_reply_lang");
+  if (seg){
+    seg.querySelectorAll(".lang-btn").forEach(btn=>{
+      btn.classList.toggle("on", btn.getAttribute("data-lang") === replyLang);
+    });
+  }
+  const pill = $("langPill");
+  if (pill){
+    setLab(pill, replyLang === "en" ? "EN" : "中文");
+    pill.title = replyLang === "en"
+      ? "Live language: English (next reply). Click to switch to 中文"
+      : "直播语言：中文（下一条回复生效）。点击切换 English";
+  }
+}
+async function setReplyLang(lang, {quiet} = {}){
+  const next = normalizeReplyLang(lang);
+  if (next === replyLang && quiet) { syncReplyLangUi(next); return; }
+  syncReplyLangUi(next);
+  try{
+    const r = await api("/api/settings", {method:"POST", body: JSON.stringify({llm: {reply_lang: next}})});
+    const saved = ((r && r.settings && r.settings.llm) || {}).reply_lang;
+    syncReplyLangUi(saved || next);
+    if (!quiet){
+      toast(next === "en"
+        ? "Live language → English (next reply)"
+        : "直播语言 → 中文（下一条回复生效）");
+    }
+  }catch(e){
+    toast("语言切换失败: " + (e.message || e), true);
+  }
+}
+$("s_reply_lang") && $("s_reply_lang").addEventListener("click", (e)=>{
+  const btn = e.target.closest(".lang-btn");
+  if (!btn) return;
+  setReplyLang(btn.getAttribute("data-lang"));
+});
+$("langPill") && $("langPill").addEventListener("click", ()=>{
+  setReplyLang(replyLang === "en" ? "zh" : "en");
+});
+
 function isS3Model(m){ return String(m || "").startsWith("vidu-s3"); }
 function syncModelUi(){
   const act = $("sectAction");
@@ -4511,12 +4584,18 @@ $("s_model") && $("s_model").addEventListener("change", syncModelUi);
 async function loadSettings(){
   try{
     const s = await api("/api/settings");
-    { const m = s.model || "vidu-s2";
-      $("s_model").value = (m === "vidu-s3" || m === "vidu-s2") ? m : "vidu-s2"; }
+    { const m = s.model || "vidu-s3";
+      const next = (m === "vidu-s3" || m === "vidu-s2") ? m : "vidu-s3";
+      if ($("s_model").value !== next) $("s_model").value = next;
+      // 自定义下拉靠 change 刷新按钮文案；程序写 value 不会自动触发
+      $("s_model").dispatchEvent(new Event("change", { bubbles: true }));
+      if (typeof window.syncUiSelect === "function") window.syncUiSelect($("s_model"));
+    }
     $("s_greeting").value = (s.session||{}).greeting || "";
     $("s_idle").value = Math.max(1, Math.round(((s.session||{}).idle_timeout_seconds ?? 300) / 60));
     $("s_maxdur").value = Math.max(2, Math.round(((s.session||{}).max_duration_seconds ?? 1800) / 60));
     $("s_persent").checked = (s.session||{}).send_output_per_sentence !== false;
+    syncReplyLangUi((s.llm||{}).reply_lang || "zh");
     $("s_llm_sys").value = (s.llm||{}).system_prompt || "";
     $("s_dan_interval").value = Math.round(((s.danmaku||{}).read_interval_ms ?? 20000) / 1000);
     $("s_dan_vip_interval").value = Math.round(((s.danmaku||{}).vip_min_interval_ms ?? 5000) / 1000);
@@ -4545,6 +4624,10 @@ async function loadSettings(){
     }
     syncModelUi();
     loadBackgroundSettings();
+    // 统一刷新抽屉里自定义下拉的关合文案（避免关着 S2、打开却勾 S3）
+    if (typeof window.syncUiSelect === "function"){
+      document.querySelectorAll("#drawer select").forEach(window.syncUiSelect);
+    }
   }catch(e){ toast("读取设置失败: " + (e.message||e), true); }
   loadPersonas();
   loadPatrons();
@@ -4632,7 +4715,10 @@ $("btnSave").addEventListener("click", async ()=>{
                  reapply_after_avatar_switch: $("s_bg_en") ? !!$("s_bg_en").checked : false},
     /* temperature / max_tokens 不在客户页暴露，保留后端 config；
        选了人设时不要把文本框写回 llm.system_prompt（改人设用「保存到当前人设」）。 */
-    ...($("s_llm_sys").dataset.ro === "1" ? {} : {llm: {system_prompt: $("s_llm_sys").value}}),
+    llm: {
+      reply_lang: normalizeReplyLang(replyLang),
+      ...($("s_llm_sys").dataset.ro === "1" ? {} : {system_prompt: $("s_llm_sys").value}),
+    },
     session: {greeting: $("s_greeting").value,
               idle_timeout_seconds: Math.max(60, Math.round((Number($("s_idle").value) || 5) * 60)),
               max_duration_seconds: Math.max(120, Math.round((Number($("s_maxdur").value) || 30) * 60)),
@@ -5171,6 +5257,13 @@ setInterval(()=>{ if ($("choreo") && $("choreo").style.display !== "none") loadC
     });
     if (openWrap && openWrap !== except) openWrap = null;
   }
+  /** 程序写 select.value 后刷新按钮文案与勾选项（原生 change 不一定触发） */
+  window.syncUiSelect = function syncUiSelect(sel){
+    if (!sel) return;
+    const wrap = sel.closest(".ui-select");
+    if (!wrap || typeof wrap._uiSelectRefresh !== "function") return;
+    wrap._uiSelectRefresh();
+  };
   function enhance(sel){
     if (!sel || sel.dataset.uiSelect === "1" || sel.closest(".ui-select")) return;
     sel.dataset.uiSelect = "1";
@@ -5192,16 +5285,19 @@ setInterval(()=>{ if ($("choreo") && $("choreo").style.display !== "none") loadC
 
     function syncLabel(){
       const opt = sel.options[sel.selectedIndex];
-      btn.textContent = opt ? opt.textContent : "请选择";
+      const label = opt ? opt.textContent : "请选择";
+      if (btn.textContent !== label) btn.textContent = label;
     }
     function rebuild(){
       menu.innerHTML = "";
+      const cur = String(sel.value || "");
       [...sel.options].forEach((opt, i) => {
+        const on = String(opt.value) === cur || (!!opt.selected && cur === "");
         const item = document.createElement("button");
         item.type = "button";
-        item.className = "ui-select-opt" + (opt.selected ? " on" : "");
+        item.className = "ui-select-opt" + (on ? " on" : "");
         item.setAttribute("role", "option");
-        item.setAttribute("aria-selected", opt.selected ? "true" : "false");
+        item.setAttribute("aria-selected", on ? "true" : "false");
         item.textContent = opt.textContent;
         item.disabled = !!opt.disabled;
         item.addEventListener("click", (e) => {
@@ -5218,16 +5314,18 @@ setInterval(()=>{ if ($("choreo") && $("choreo").style.display !== "none") loadC
       });
       syncLabel();
     }
+    wrap._uiSelectRefresh = () => { syncLabel(); rebuild(); };
     btn.addEventListener("click", (e) => {
       e.preventDefault(); e.stopPropagation();
+      // 展开前先按当前 value 同步，避免「关着显示旧项、打开才对上」
+      rebuild();
       const willOpen = !wrap.classList.contains("open");
       closeAll(willOpen ? wrap : null);
       wrap.classList.toggle("open", willOpen);
       btn.setAttribute("aria-expanded", willOpen ? "true" : "false");
       openWrap = willOpen ? wrap : null;
-      if (willOpen) rebuild();
     });
-    sel.addEventListener("change", () => { syncLabel(); if (wrap.classList.contains("open")) rebuild(); });
+    sel.addEventListener("change", () => { syncLabel(); rebuild(); });
     const mo = new MutationObserver(() => rebuild());
     mo.observe(sel, {childList:true, subtree:true, characterData:true, attributes:true});
     rebuild();

@@ -164,15 +164,24 @@ class LLMClient:
                 pass
         return (os.environ.get("DEEPSEEK_API_KEY") or "").strip()
 
+    _REPLY_LANG_SUFFIX = {
+        "zh": "\n\n# 语言\n请始终用简体中文口语回复，不要用英文作答。",
+        "en": "\n\n# Language\nAlways reply in natural spoken English only. Do not reply in Chinese.",
+    }
+
+    def reply_lang(self) -> str:
+        lang = str((self.conf() or {}).get("reply_lang") or "zh").strip().lower()
+        return lang if lang in self._REPLY_LANG_SUFFIX else "zh"
+
     def system_prompt(self) -> str:
         """人设优先级: config.llm.persona 指向的 personas/<id>.json > llm.system_prompt。
-        (2026-10-29 人设库: 支持并存多套人设, 设置里切换)"""
+        (2026-10-29 人设库: 支持并存多套人设, 设置里切换)
+        末尾追加 llm.reply_lang 语言约束（舞台「直播语言」切换）。"""
         from . import personas as _per
         conf = self.conf()
         p = _per.active_prompt(conf)
-        if p:
-            return p
-        return conf.get("system_prompt") or "你是一个口语化的中文数字人助手。"
+        base = p or conf.get("system_prompt") or "你是一个口语化的中文数字人助手。"
+        return str(base).rstrip() + self._REPLY_LANG_SUFFIX[self.reply_lang()]
 
     def _messages(self, user_text: str) -> list[dict]:
         msgs = [{"role": "system", "content": self.system_prompt()}]

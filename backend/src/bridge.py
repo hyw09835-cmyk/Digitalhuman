@@ -1,7 +1,7 @@
 """FastAPI 桥: 舞台页 + 会话/聊天/点播/设置/动作库 路由。密钥只在本进程, 不下浏览器。
 
 端点一览:
-  页面    GET  /stage                     舞台页
+  页面    GET  /stage                     舞台页(Vidu)
   会话    POST /api/live/start            创建组件版会话 + conn_init(可带覆盖参数)
           GET  /api/live/status?since=N   状态 + 增量字幕
           POST /api/live/stop             挂断
@@ -860,6 +860,46 @@ async def tts_preview(body: PreviewBody):
 
 # ───────────────────────── 设置 ─────────────────────────
 
+_EDGE_VOICE_ZH = "zh-CN-XiaoxiaoNeural"
+_EDGE_VOICE_EN = "en-US-JennyNeural"
+
+
+def _normalize_reply_lang(lang) -> str:
+    s = str(lang or "zh").strip().lower()
+    return s if s in ("zh", "en") else "zh"
+
+
+def _sync_edge_voice_for_reply_lang(merged: dict) -> dict:
+    """reply_lang 切换时：仅当 edge_voice 仍是语种默认族时，自动跟到对应 Neural 音色。
+    不覆盖用户自选的非 zh-/en- 音色或克隆预设名。"""
+    llm = merged.get("llm") or {}
+    lang = _normalize_reply_lang(llm.get("reply_lang"))
+    tts = merged.get("tts") or {}
+    if tts_provider(tts) != "edge":
+        return merged
+    ev = str(tts.get("edge_voice") or "").strip()
+    want = _EDGE_VOICE_EN if lang == "en" else _EDGE_VOICE_ZH
+    # 空、或仍是对方语种默认族 → 可跟随；其它自定义音色不动
+    follow = (not ev) or ev.startswith("zh-CN-") or ev.startswith("zh-") or ev.startswith("en-")
+    if not follow or ev == want:
+        return merged
+    if lang == "en" and (not ev or ev.startswith("zh")):
+        return appconf.patch({"tts": {"edge_voice": want}})
+    if lang == "zh" and (not ev or ev.startswith("en")):
+        return appconf.patch({"tts": {"edge_voice": want}})
+    return merged
+
+
+def _refresh_engine_tts(merged: dict) -> None:
+    c = merged.get("tts") or {}
+    if getattr(engine.tts, "provider", "omnivoice") != tts_provider(c):
+        engine.tts = build_tts(c)
+        return
+    engine.tts.cfg_base = (c.get("omnivoice_base") or "").rstrip("/")
+    if hasattr(engine.tts, "default_voice"):
+        engine.tts.default_voice = str(c.get("edge_voice") or getattr(engine.tts, "default_voice", ""))
+
+
 @app.get("/api/settings")
 async def settings_get():
     return appconf.public()
@@ -867,14 +907,16 @@ async def settings_get():
 
 @app.post("/api/settings")
 async def settings_post(body: dict):
-    merged = appconf.patch(body or {})
-    # 引擎里的 TTS 基址跟随配置
-    c = merged.get("tts") or {}
-    # provider 换了(omnivoice ↔ say) → 换一个 TTS 实例, 否则要重启桥才生效
-    if getattr(engine.tts, "provider", "omnivoice") != tts_provider(c):
-        engine.tts = build_tts(c)
-    else:
-        engine.tts.cfg_base = (c.get("omnivoice_base") or "").rstrip("/")
+    body = dict(body or {})
+    # 规范化直播语言
+    if isinstance(body.get("llm"), dict) and "reply_lang" in body["llm"]:
+        body["llm"] = dict(body["llm"])
+        body["llm"]["reply_lang"] = _normalize_reply_lang(body["llm"].get("reply_lang"))
+    merged = appconf.patch(body)
+    if isinstance(body.get("llm"), dict) and "reply_lang" in body["llm"]:
+        merged = _sync_edge_voice_for_reply_lang(merged)
+    # 引擎里的 TTS 基址 / edge 默认音色跟随配置
+    _refresh_engine_tts(merged)
     return {"ok": True, "settings": appconf.public()}
 
 
@@ -1704,11 +1746,19 @@ def _commerce_outfits_payload(data: dict | None = None) -> dict:
         if not st:
             st = "ready" if row["avatar_ready"] else ("none" if not row["preview_ready"] else "none")
             row["prepare_status"] = st
-        row["live_ready"] = bool(row["avatar_ready"])
-        # 小白模式：只有形象就绪才能试穿（不再用裁头参考图）
-        row["can_dress"] = bool(row["live_ready"])
-        row["status_label"] = _commerce_prepare_label(
-            st, avatar_ready=row["avatar_ready"], dress_ready=False)
+        mode = str(data.get("dress_mode") or "avatar").strip().lower()
+        garment_first = mode in ("garment", "garment_only", "soft")
+        row["live_ready"] = bool(row["avatar_ready"]) or (
+            garment_first and row["dress_ready"])
+        # avatar 硬切：需形象就绪；garment：有无人脸换装图即可
+        row["can_dress"] = bool(row["dress_ready"]) if garment_first else bool(row["avatar_ready"])
+        if (not garment_first) and row["avatar_ready"]:
+            row["status_label"] = "可直播(整形象硬切)"
+        elif garment_first and row["dress_ready"]:
+            row["status_label"] = "可试穿(只换衣)"
+        else:
+            row["status_label"] = _commerce_prepare_label(
+                st, avatar_ready=row["avatar_ready"], dress_ready=row["dress_ready"])
         outfits.append(row)
     outfits.sort(key=lambda x: int(x.get("order") or 0))
     return {
@@ -1720,6 +1770,9 @@ def _commerce_outfits_payload(data: dict | None = None) -> dict:
         "auto_start": bool(data.get("auto_start", True)),
         "speech_rate": data.get("speech_rate") or "+32%",
         "switch_wait_seconds": int(data.get("switch_wait_seconds") or 16),
+        "dress_mode": str(data.get("dress_mode") or "avatar"),
+        "dress_fallback_garment": bool(data.get("dress_fallback_garment", True)),
+        "dress_fallback_avatar": bool(data.get("dress_fallback_avatar", False)),
         "avatar_outfit_id": data.get("avatar_outfit_id") or "",
         "koubo_script": "koubo/scripts/outfit-showcase.txt",
         "beginner_mode": True,
@@ -2149,7 +2202,7 @@ class CommerceDressBody(BaseModel):
 
 @app.post("/api/commerce/dress")
 async def commerce_dress(body: CommerceDressBody):
-    """一键试穿：只用整图形象切换（switch_avatar），不裁头、不走参考图换装。"""
+    """一键试穿：默认整形象硬切(switch_avatar)；失败可降级只换衣。"""
     oid = (body.outfit_id or "").strip()
     if not oid:
         raise err(400, "需要 outfit_id")
@@ -2157,42 +2210,42 @@ async def commerce_dress(body: CommerceDressBody):
     hit = next((x for x in (data.get("outfits") or []) if str(x.get("id")) == oid), None)
     if not hit:
         raise err(404, f"目录里没有 {oid}")
+    mode = str(data.get("dress_mode") or "avatar").strip().lower()
+    garment_first = mode in ("garment", "garment_only", "soft")
+    dress_ok = bool(_commerce_asset(str(hit.get("ref_dress") or "")))
+    preview_ok = bool(_commerce_asset(str(hit.get("ref_preview") or "")))
     aid = str(hit.get("avatar_id") or "").strip()
-    ready = str(hit.get("prepare_status") or "").lower() == "ready" and bool(aid)
-    if not ready:
-        # 有图就自动再生成；没有图让用户上传
-        if _commerce_asset(str(hit.get("ref_preview") or "")):
+    avatar_ready = str(hit.get("prepare_status") or "").lower() == "ready" and bool(aid)
+    if garment_first:
+        if not dress_ok and preview_ok:
+            src = _commerce_asset(str(hit.get("ref_preview") or ""))
+            dest = COMMERCE_ASSETS / f"{oid}-dress.jpg"
+            if src:
+                _auto_dress_from_preview(src, dest)
+                hit["ref_dress"] = dest.name
+                _patch_outfit_fields(oid, ref_dress=dest.name)
+                dress_ok = True
+        if not dress_ok and not avatar_ready:
+            raise err(400, "请先上传试穿照（系统会生成无人脸换装图）")
+    elif not avatar_ready:
+        if preview_ok:
             _kick_prepare_outfit(oid)
-            raise err(409, "造型还在生成中，请等卡片变成「可直播」再试穿")
-        raise err(400, "请先上传正面全身试穿照，等变成「可直播」再试穿")
-    # 与开播底图同一形象 → 画面不会变（不是渲染慢）
-    conf_aid = str((appconf.load().get("avatar") or {}).get("avatar_id") or "").strip()
-    last = (engine.prompt_state() or {})
-    # 专场导演记住的当前形象
+            raise err(409, "造型还在生成中，请等「可直播」再试穿")
+        raise err(400, "请先上传试穿照并等造型就绪")
     com = getattr(engine, "commerce", None)
-    cur = str(getattr(com, "_current_avatar_id", "") or conf_aid)
-    if aid and cur and aid == cur:
-        return {
-            "ok": True, "skipped": True, "mode": "same_avatar",
-            "outfit_id": oid, "name": hit.get("name"), "avatar_id": aid,
-            "message": "当前画面已是这套形象，请点另一套（例如紫色雕塑）才能看出换装",
-        }
+    if com is None:
+        raise err(503, "带货导演未初始化")
+    if not engine._ws_ok():
+        raise err(409, "请先开始直播")
     try:
-        out = await engine.switch_outfit_avatar(
-            avatar_id=aid, holder="manual", settle_s=6.0)
-        if com is not None:
-            try:
-                com._current_avatar_id = aid
-            except Exception:  # noqa: BLE001
-                pass
+        out = await com.dress_outfit(hit, holder="manual")
         return {
-            **out,
+            **(out or {}),
             "outfit_id": oid,
             "name": hit.get("name"),
-            "mode": "switch_avatar",
-            "status_label": "可直播",
-            "from_avatar_id": cur,
-            "to_avatar_id": aid,
+            "status_label": (
+                "可试穿(只换衣)" if (out or {}).get("mode") == "garment"
+                else "可直播(整形象硬切)"),
         }
     except RuntimeError as e:
         msg = str(e)
