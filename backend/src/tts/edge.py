@@ -23,7 +23,11 @@ import time
 from . import audio
 
 # 无 voices_dir 时的内置预设: 挑了几个适合"甜美女主播"人设的
+# natural_host = 本机(无 SiliconFlow/MLX)可跑的最自然女声: 晓晓零调校
 BUILTIN_VOICES: dict[str, dict] = {
+    "natural_host": {"name": "natural_host", "label": "自然女声·晓晓（本机最优）",
+                     "kind": "edge", "voice": "zh-CN-XiaoxiaoNeural",
+                     "rate": "+0%", "pitch": "+0Hz"},
     "xiaoxiao": {"name": "xiaoxiao", "label": "晓晓·甜美温柔",
                  "kind": "edge", "voice": "zh-CN-XiaoxiaoNeural",
                  "rate": "+0%", "pitch": "+0Hz"},

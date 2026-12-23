@@ -86,12 +86,14 @@ def _asset(name: str) -> pathlib.Path | None:
 
 
 def dress_user_text(hit: dict) -> str:
-    """换装口令：短句；官方建议配合 kind=garment。"""
+    """换装口令：短、硬切语义（官方 type11 user_text / 形象描述配合）。"""
     name = (hit.get("name") or hit.get("short") or "这套衣服").strip()
     custom = (hit.get("user_text") or "").strip()
-    if custom and len(custom) <= 80:
-        return custom[:120]
-    return f"换上参考图里的「{name}」整套衣服"[:120]
+    if custom:
+        # 硬切：去掉「慢慢」「渐变」类措辞，压到官方建议短上下文
+        t = re.sub(r"(慢慢|逐渐|渐变|过渡|融化|溶解)", "", custom)
+        return (t.strip() or f"整套换成「{name}」，立刻切换，不要残留旧衣服")[:120]
+    return f"整套换成「{name}」，立刻切换，不要残留旧衣服"[:120]
 
 
 class CommerceDirector:
@@ -113,6 +115,7 @@ class CommerceDirector:
         self._sku_loops_done = 0
         self._last_intent_at = 0.0  # 最近一次有意义弹幕(延后软超时)
         self._current_avatar_id = ""  # 专场内当前形象，避免重复 switch
+        self._current_garment_id = ""  # 当前 garment 套装 id
 
     # ── 对外状态 ─────────────────────────────────────────
     def active(self) -> bool:
@@ -167,8 +170,15 @@ class CommerceDirector:
         self.started_at = time.time()
         self.current_id = ""
         self._apply_fast_speech(True)
+        self._apply_commerce_persona(True)
         try:
             self.engine._prompt_holder = "commerce"
+        except Exception:  # noqa: BLE001
+            pass
+        # 专场期间强制开编排，缩短罚站
+        try:
+            self.engine._choreo_enabled = True
+            self.engine._choreo_runs = 0
         except Exception:  # noqa: BLE001
             pass
         self._sku_open = False
@@ -184,7 +194,7 @@ class CommerceDirector:
             self._current_avatar_id = ""
         if self._current_avatar_id:
             self._note(f"开播底图 {self._current_avatar_id[:12]}…（同款套装会跳过切换）")
-        self._note("带货专场开始 · 经典SKU导演：讲完/安静就切，弹幕可打断")
+        self._note("带货专场开始 · 整形象硬切 · 讲完/安静就切，弹幕可打断")
         self.task = asyncio.create_task(self._run_showcase())
         if self.dan_task is None or self.dan_task.done():
             self.dan_task = asyncio.create_task(self._dan_worker())
@@ -199,6 +209,7 @@ class CommerceDirector:
         self._soft_deadline = 0.0
         self._sku_loops_done = 0
         self._apply_fast_speech(False)
+        self._apply_commerce_persona(False)
         try:
             self.engine.prompt_release("commerce")
         except Exception:  # noqa: BLE001
@@ -228,6 +239,25 @@ class CommerceDirector:
             rate = f"{rate}%"
         setattr(self.engine, "_tts_rate_override", rate)
         self._note(f"带货语速 {rate}")
+
+    def _apply_commerce_persona(self, on: bool) -> None:
+        """专场切到带货人设（官方 persona 模板风格）；结束恢复。"""
+        try:
+            if not on:
+                prev = getattr(self, "_persona_before", None)
+                if prev:
+                    appconf.patch({"llm": {"persona": prev}})
+                setattr(self, "_persona_before", None)
+                return
+            cur = str((appconf.load().get("llm") or {}).get("persona") or "").strip()
+            cat = load_catalog()
+            want = str(cat.get("persona") or "commerce_host").strip() or "commerce_host"
+            self._persona_before = cur or "xiaoyu"
+            if cur != want:
+                appconf.patch({"llm": {"persona": want}})
+                self._note(f"人设 → {want}")
+        except Exception as e:  # noqa: BLE001
+            print(f"[commerce] persona skip: {e}", flush=True)
 
     # ── 弹幕接入(引擎 hook) ───────────────────────────────
     def enqueue_danmaku(self, text: str, priority: str = "normal", *,
@@ -288,7 +318,8 @@ class CommerceDirector:
                 if idx < len(outfits) - 1:
                     nxt = outfits[idx + 1]
                     nname = nxt.get("short") or nxt.get("name") or "下一套"
-                    await self._say(f"好，这套先讲到这儿。接下来看「{nname}」。")
+                    await self._host_gesture(idx + 3)
+                    await self._say(f"行，这套先这样。下一套「{nname}」。")
             if self._stop or not self.engine._ws_ok():
                 return
             self._sku_open = True
@@ -351,15 +382,22 @@ class CommerceDirector:
         if self._stop:
             return
 
-        # 1) 换装：开场钩子并行；换装期暂不抢麦
+        # 1) 换装：编排短暂停 + 话术盖场；硬切瞬间不发 type9
+        try:
+            self.engine._choreo_pause(12.0)
+            self.engine._mark_feed_pressure(4.0)
+        except Exception:  # noqa: BLE001
+            pass
         dress_task = asyncio.create_task(self._dress(it, wait_s))
-        hook = (it.get("intro") or it.get("pitch") or "").strip()
-        hook = re.sub(
-            r"(我)?(现在)?(马上)?换上(给你们看|给你看|看看)?[上身效果]*[。！]?$",
-            "", hook).strip()
-        await asyncio.sleep(0.3)
-        if hook and not self._stop:
-            await self._say(hook)
+        cover = self._dress_cover_lines(it)
+        for ci, line in enumerate(cover):
+            if self._stop or dress_task.done():
+                break
+            await self._say(line)
+            await asyncio.sleep(0.22 if ci == 0 else 0.38)
+        # 换装还没完再补一句互动，避免干等冷场
+        if not dress_task.done() and not self._stop:
+            await self._say("喜欢的先扣数字占着，我换好继续讲细节。")
         ok = False
         try:
             ok = await dress_task
@@ -369,6 +407,12 @@ class CommerceDirector:
             return
         if not ok:
             self._note(f"「{name}」换装未确认，仍继续本 SKU 导演")
+        else:
+            # 硬切后稳住一下，再连续两条展示（有间隔），恢复互动感
+            await asyncio.sleep(0.55)
+            await self._host_gesture(1)
+            await asyncio.sleep(0.45)
+            await self._host_gesture(2)
 
         # 2) 换装完成后才开始计软超时（不把换装等待算进「死卡」）
         pitch_start = time.time()
@@ -379,7 +423,7 @@ class CommerceDirector:
         self._sku_open = True
         slices = self._sku_slices(it)
         if not slices:
-            slices = [f"现在看的是「{name}」，喜欢扣数字，尺码面料直接问。"]
+            slices = [f"身上这套是「{name}」，喜欢扣数字，尺码直接问。"]
         self._note(f"{name} · SKU 导演开(可打断) · {len(slices)} 切片")
         await self._host_gesture(0)
 
@@ -393,7 +437,7 @@ class CommerceDirector:
                     self._soft_deadline = min(bumped, float(self._slot_until))
             # 有弹幕时让出麦：等 worker 消化（不推进切片）
             if self.queue or self._busy:
-                await asyncio.sleep(0.35)
+                await asyncio.sleep(0.28)
                 continue
             elapsed = now - pitch_start
             if self._should_advance_sku(elapsed, min_s, pitch_loops, now):
@@ -403,11 +447,10 @@ class CommerceDirector:
             if si % len(slices) == 0:
                 self._sku_loops_done += 1
                 self._note(f"{name} · 话术第 {self._sku_loops_done}/{pitch_loops} 轮")
-            # 每隔一切片塞一个展示动作（type9，不出声），避免主播站桩
-            if si % 2 == 1:
-                await self._host_gesture(si)
+            # 句句前带展示动作（压力期 _host_gesture 会自行跳过，不冷场也不硬叠）
+            await self._host_gesture(si)
             await self._say(line)
-            await asyncio.sleep(0.28)
+            await asyncio.sleep(0.16)
 
         self._sku_open = False
         reason = self._advance_reason(
@@ -444,8 +487,9 @@ class CommerceDirector:
         return f"已播 {int(elapsed)}s"
 
     def _sku_slices(self, it: dict) -> list[str]:
-        """短切片: intro → 卖点 → 细节 → 面料 → 尺码一句 → 促单。"""
+        """短切片: intro → 多卖点 → 细节/场景/搭配 → 面料 → 上身感 → 尺码 → 促单。"""
         name = it.get("short") or it.get("name") or "这套"
+        order = it.get("order") or ""
         out: list[str] = []
 
         def add(text: str, *, limit: int = 90) -> None:
@@ -461,19 +505,50 @@ class CommerceDirector:
                 t += "。"
             out.append(t)
 
+        def add_many(items, *, limit: int = 72, prefix: str = "") -> None:
+            for raw in items or []:
+                s = str(raw).strip()
+                if not s:
+                    continue
+                add((prefix + s) if prefix else s, limit=limit)
+
         intro = (it.get("intro") or "").strip()
         intro = re.sub(
             r"(我)?(现在)?(马上)?换上(给你们看|给你看|看看)?[上身效果]*[。！]?$",
             "", intro).strip()
         add(intro)
         add(it.get("pitch") or "")
+        add_many(it.get("pitch_lines") or [], limit=78)
         highs = [str(x).strip() for x in (it.get("highlights") or []) if str(x).strip()]
         if highs:
-            add("看细节：" + "，".join(highs[:3]), limit=80)
-        add(it.get("fabric_short") or it.get("fabric") or "", limit=70)
-        add(it.get("on_body") or "", limit=50)
-        add(it.get("size_guide") or "", limit=70)
-        add(it.get("urgency") or f"喜欢「{name}」扣对应数字，小黄车挂着。", limit=60)
+            add("细节看这儿，" + "，".join(highs[:4]), limit=78)
+            # 单点拆开讲，避免一整串念完就空
+            for h in highs[:4]:
+                add(f"这一处是{h}", limit=40)
+        add_many(it.get("details") or [], limit=78)
+        add_many(it.get("scenes") or it.get("occasions") or [], limit=72)
+        add_many(it.get("styling") or [], limit=72, prefix="")
+        add(it.get("who_for") or "", limit=64)
+        add(it.get("compare") or "", limit=72)
+        add(it.get("fabric_short") or "", limit=64)
+        # 面料再补一句长描述首句（与 short 不同才加）
+        fab = (it.get("fabric") or "").strip()
+        fab_s = (it.get("fabric_short") or "").strip()
+        if fab and fab != fab_s:
+            add(fab, limit=70)
+        add(it.get("on_body") or "", limit=52)
+        add_many(it.get("feel_lines") or [], limit=64)
+        sg = (it.get("size_guide") or "").strip()
+        if sg:
+            add("尺码说一句，" + sg, limit=68)
+        add(it.get("size_tip") or "", limit=64)
+        ctas = [str(x).strip() for x in (it.get("cta_lines") or []) if str(x).strip()]
+        if ctas:
+            add_many(ctas, limit=56)
+        else:
+            dig = str(order) if order else "数字"
+            add(it.get("urgency") or f"喜欢「{name}」扣{dig}，车里挂着。", limit=52)
+            add(f"还想对比别的直接扣一到四，这套是「{name}」。", limit=52)
         # 去重保序
         seen: set[str] = set()
         uniq: list[str] = []
@@ -486,51 +561,161 @@ class CommerceDirector:
 
     # ── 换装 ─────────────────────────────────────────────
     async def _dress(self, it: dict, wait_s: int) -> bool:
-        """可靠换装：先 remove → 冷却 → switch。
-        不打断口播；直切容易「回执成功但半换/异形」。"""
+        """默认整形象硬切；失败可降级只换衣。"""
         if not self.engine._ws_ok():
             return False
         self._dressing = True
         try:
-            want = str(it.get("id") or "")
-            name = it.get("short") or it.get("name") or want
-            # 用目录最新状态（上传后异步建形象）
-            fresh = self._outfit_by_id(want, load_catalog().get("outfits") or []) or it
-            it = fresh
-            aid = str(it.get("avatar_id") or "").strip()
-            ready = str(it.get("prepare_status") or "").lower() == "ready" and bool(aid)
-            if not ready:
-                self._note(f"「{name}」造型未就绪，跳过切形象（请上传试穿照并等「可直播」）")
-                return False
-            cur_aid = str(getattr(self, "_current_avatar_id", "") or "")
-            if cur_aid and cur_aid == aid:
-                # 不是渲染慢：目标就是当前画面，切换无视觉差
-                self._note(f"「{name}」与当前画面同一形象，跳过切换（请试下一套如紫色）")
-                return True
-            try:
-                out = await self.engine.switch_outfit_avatar(
-                    avatar_id=aid, holder="commerce", settle_s=5.0)
-            except Exception as e:  # noqa: BLE001
-                self._note(f"形象切换失败: {str(e)[:100]}")
-                return False
-            if self._stop:
-                return False
-            ok = bool((out or {}).get("final_ok") or (out or {}).get("ok"))
-            if ok:
-                self._current_avatar_id = aid
-                self._note(f"已换上 {name}（整图形象切换 → {aid[:12]}…）")
-                return True
-            self._note(f"形象切换未确认 · {name}")
-            return False
+            out = await self.dress_outfit(it, holder="commerce")
+            return bool((out or {}).get("ok"))
         finally:
             self._dressing = False
 
+    async def dress_outfit(self, it: dict, *, holder: str = "commerce") -> dict:
+        """对外统一换装：默认整形象硬切(switch_avatar 无转场)；可选 garment 兜底。"""
+        cat = load_catalog()
+        want = str(it.get("id") or "")
+        name = it.get("short") or it.get("name") or want
+        fresh = self._outfit_by_id(want, cat.get("outfits") or []) or it
+        it = fresh
+        mode = str(cat.get("dress_mode") or "avatar").strip().lower()
+        fb_garment = bool(cat.get("dress_fallback_garment", True))
+        fb_avatar = bool(cat.get("dress_fallback_avatar", False))
+        # 显式只要 garment
+        if mode in ("garment", "garment_only", "soft"):
+            if self._current_garment_id and self._current_garment_id == want:
+                self._note(f"「{name}」已是当前服装，跳过")
+                return {"ok": True, "skipped": True, "mode": "same_garment", "outfit_id": want}
+            try:
+                out = await self._dress_via_garment(it, holder=holder)
+                if out.get("ok"):
+                    return out
+                self._note(f"「{name}」只换衣未确认" + ("，尝试切形象" if fb_avatar else ""))
+            except Exception as e:  # noqa: BLE001
+                self._note(f"只换衣失败: {str(e)[:90]}" + (" → 切形象" if fb_avatar else ""))
+                out = {"ok": False, "mode": "garment", "error": str(e)[:120]}
+            if fb_avatar:
+                return await self._dress_via_avatar(it, holder=holder)
+            return out if isinstance(out, dict) else {"ok": False, "mode": "garment"}
+        # 默认 / avatar：整体硬切（官方 type16，switch_videos=[]）
+        try:
+            out = await self._dress_via_avatar(it, holder=holder)
+            if out.get("ok") or out.get("skipped"):
+                return out
+            self._note(f"「{name}」硬切未确认" + ("，尝试只换衣兜底" if fb_garment else ""))
+        except Exception as e:  # noqa: BLE001
+            self._note(f"硬切失败: {str(e)[:90]}" + (" → 只换衣兜底" if fb_garment else ""))
+            out = {"ok": False, "mode": "switch_avatar", "error": str(e)[:120]}
+        if not fb_garment:
+            return out if isinstance(out, dict) else {"ok": False, "mode": "switch_avatar"}
+        return await self._dress_via_garment(it, holder=holder)
+
+    async def _dress_via_garment(self, it: dict, *, holder: str) -> dict:
+        """type11 kind=garment：同一会话只换衣服；可与背景同帧挂上。"""
+        want = str(it.get("id") or "")
+        name = it.get("short") or it.get("name") or want
+        uri = await self._upload_dress(it)
+        ut = dress_user_text(it)
+        stamp = int(time.time()) % 100000
+        imgs = [{
+            "image_uri": uri,
+            "image_id": f"garment-{want}-{stamp}",
+            "kind": "garment",
+            "user_text": ut,
+        }]
+        # 与固定背景同一次 switch，避免 remove 后只挂景把衣服顶掉
+        bg_cfg = appconf.load().get("background") or {}
+        if bg_cfg.get("enabled", True):
+            try:
+                bg_uri, _src = await self.engine._resolve_background_uri(bg_cfg)
+                self.engine._bg_cached_uri = bg_uri
+                self.engine._bg_seq = int(getattr(self.engine, "_bg_seq", 0) or 0) + 1
+                imgs.append({
+                    "image_uri": bg_uri,
+                    "image_id": f"live-bg-{self.engine._bg_seq}",
+                    "kind": "background",
+                    "user_text": (bg_cfg.get("user_text") or
+                                  "保持固定直播棚景，人物主体与比例不变")[:200],
+                })
+            except Exception as e:  # noqa: BLE001
+                print(f"[commerce] bg bundle skip: {e}", flush=True)
+        self._note(f"只换衣「{name}」…")
+        # 不用 prompt_replace（它会强制全部 kind=garment）；自管 remove→cool→switch
+        who = (holder or "commerce").strip() or "commerce"
+        async with self.engine._dress_lock:
+            self.engine._prompt_holder = who
+            if self.engine._prompt_mounted:
+                await self.engine.prompt_op([], "remove", holder=who, force=True, cool_s=12.0)
+                left = float(self.engine._prompt_cool_until or 0) - time.time()
+                if left > 0:
+                    await asyncio.sleep(left)
+            else:
+                await asyncio.sleep(0.8)
+            t0 = time.time()
+            out = await self.engine.prompt_op(imgs, "switch", holder=who, force=True)
+            seq = int(out.get("seq_id") or 0)
+            final = await self.engine.prompt_wait_final(t0, seq_id=seq, timeout=22.0)
+            await asyncio.sleep(5.0)
+            out["final"] = final
+            out["final_ok"] = bool(final.get("success")) if final.get("success") is not None else True
+        ok = bool(out.get("final_ok") or out.get("ok"))
+        if ok:
+            self._current_garment_id = want
+            self.current_id = want
+            self.engine._bg_active = any(
+                str(x.get("kind")) == "background" for x in imgs)
+            self._note(f"已换上 {name}（只换衣 garment"
+                       + ("+背景" if self.engine._bg_active else "") + "）")
+        out = dict(out or {})
+        out.update({"ok": ok, "mode": "garment", "outfit_id": want, "name": name})
+        return out
+
+    async def _dress_via_avatar(self, it: dict, *, holder: str) -> dict:
+        """降级：整形象 switch_avatar（更硬，但差异大）。"""
+        want = str(it.get("id") or "")
+        name = it.get("short") or it.get("name") or want
+        aid = str(it.get("avatar_id") or "").strip()
+        ready = str(it.get("prepare_status") or "").lower() == "ready" and bool(aid)
+        if not ready:
+            self._note(f"「{name}」无可用形象，无法降级切形象")
+            return {"ok": False, "mode": "switch_avatar", "outfit_id": want,
+                    "message": "造型未就绪"}
+        cur_aid = str(getattr(self, "_current_avatar_id", "") or "")
+        if cur_aid and cur_aid == aid and self._current_garment_id == want:
+            self._note(f"「{name}」与当前画面同一形象，跳过")
+            return {"ok": True, "skipped": True, "mode": "same_avatar",
+                    "outfit_id": want, "avatar_id": aid}
+        try:
+            # settle 缩短：官方无转场时准备好即切，少空等
+            out = await self.engine.switch_outfit_avatar(
+                avatar_id=aid, holder=holder, settle_s=2.8)
+        except Exception as e:  # noqa: BLE001
+            self._note(f"形象切换失败: {str(e)[:100]}")
+            return {"ok": False, "mode": "switch_avatar", "error": str(e)[:120]}
+        ok = bool((out or {}).get("final_ok") or (out or {}).get("ok"))
+        if ok:
+            self._current_avatar_id = aid
+            self._current_garment_id = want
+            self.current_id = want
+            self._note(f"已换上 {name}（整形象硬切 → {aid[:12]}…）")
+        out = dict(out or {})
+        out.update({"ok": ok, "mode": "switch_avatar", "outfit_id": want,
+                    "name": name, "avatar_id": aid})
+        return out
+
     async def _upload_dress(self, it: dict) -> str:
-        # 优先无人脸裁切版；没有再退回全身预览
-        name = str(it.get("ref_dress") or it.get("ref_preview") or "")
-        p = _asset(name)
+        """优先无人脸 *-dress.jpg；缺失则从预览自动裁头生成。"""
+        oid = str(it.get("id") or "outfit")
+        dress_name = str(it.get("ref_dress") or f"{oid}-dress.jpg")
+        p = _asset(dress_name)
         if not p:
-            raise RuntimeError(f"换装素材缺失: {name}")
+            preview = _asset(str(it.get("ref_preview") or ""))
+            if not preview:
+                raise RuntimeError(f"换装素材缺失: {dress_name}")
+            dest = ASSETS / f"{oid}-dress.jpg"
+            _crop_dress_from_preview(preview, dest)
+            p = dest
+            self._note(f"已自动生成无人脸换装图 {dest.name}")
         REFS.mkdir(parents=True, exist_ok=True)
         dest = REFS / p.name
         if p.resolve() != dest.resolve():
@@ -540,21 +725,66 @@ class CommerceDirector:
         return await vu.upload_bytes(p.read_bytes(), ctype)
 
     # ── 带货主播肢体动作(官方 type=9，不出声) ─────────────
+    # 官方 type9：单条明确动作；走动优先，禁热舞/定格；句末锁中景全身构图
     _HOST_GESTURES = (
-        "面对镜头轻轻点头微笑",
-        "右手掌心朝镜头轻轻介绍一下身上的衣服",
-        "侧身半步展示全身再回正",
-        "双手在腰侧比划一下版型",
-        "身体微微前倾像在看弹幕",
-        "对镜头轻轻挥手",
-        "自然歪头笑一下",
-        "抬手整理一下衣袖",
+        "向前自然走两步后站定看镜头，保持中景全身入画",
+        "向左横移两步再走回画面中央看镜头，保持全身入画",
+        "向右横移两步再走回画面中央看镜头，保持全身入画",
+        "边向前走边抬手介绍身上衣服，保持全身入画",
+        "侧身走两步展示全身再回正看镜头，镜头不推近",
+        "右手掌心朝镜头介绍一下身上衣服，保持全身入画",
+        "双手在腰侧比划版型和长度，保持全身入画",
+        "双手捧着衣摆轻轻抖开展示面料，保持全身入画",
+        "抬手顺着衣身向下比划长度，保持全身入画",
+        "缓慢转四分之一圈展示侧面再回正看镜头，保持全身入画",
+        "面向镜头微笑点头，保持中景全身入画",
+        "身体前倾看弹幕再抬头笑，保持全身入画",
+        "对镜头轻轻挥手，保持中景全身入画",
+        "自然歪头看镜头笑一下，保持全身入画",
+        "抬手整理衣领或袖口，保持中景构图",
+        "后退半步再向前走半步站定，保持中景全身入画",
+        "重心换到另一只脚站稳再看镜头，保持全身入画",
+        "双手张开像在推荐好物再收回，保持全身入画",
     )
+
+    def _dress_cover_lines(self, it: dict) -> list[str]:
+        """换装等待时的盖场口播：先 intro，再卖点/细节，减少「静音干等」感。"""
+        name = it.get("short") or it.get("name") or "这套"
+        out: list[str] = []
+        intro = (it.get("intro") or it.get("pitch") or "").strip()
+        intro = re.sub(
+            r"(我)?(现在)?(马上)?换上(给你们看|给你看|看看)?[上身效果]*[。！]?$",
+            "", intro).strip()
+        if intro:
+            out.append(intro if intro.endswith(("。", "！", "？")) else intro + "。")
+        else:
+            out.append(f"先换上「{name}」，稍等我一下。")
+        for key in ("pitch_lines", "details", "feel_lines"):
+            for raw in (it.get(key) or [])[:2]:
+                s = str(raw).strip()
+                if not s:
+                    continue
+                if not s.endswith(("。", "！", "？", "~", "～")):
+                    s += "。"
+                if s not in out:
+                    out.append(s)
+                if len(out) >= 4:
+                    break
+            if len(out) >= 4:
+                break
+        out.append("造型这边马上好，喜欢的先盯着看。")
+        return out[:5]
 
     async def _host_gesture(self, idx: int = 0) -> None:
         """切片间隙发一条自然语言动作；失败不影响口播。"""
         if not self.engine._ws_ok() or self._dressing:
             return
+        busy = getattr(self.engine, "_auto_action_busy", None)
+        if callable(busy):
+            # 允许说话时比划；只在换装/喂流压力/硬切冷却时跳过
+            why = busy(allow_while_speaking=True)
+            if why in ("dressing", "feed_pressure", "avatar_switch"):
+                return
         text = self._HOST_GESTURES[int(idx) % len(self._HOST_GESTURES)]
         try:
             await self.engine.cmd(text, source="choreo")
@@ -623,11 +853,19 @@ class CommerceDirector:
             self.current_id = str(hit.get("id") or self.current_id)
             dress_task = asyncio.create_task(self._dress(hit, wait_s))
             bits = [f"好，给{nick}再看一遍「{hit.get('short') or hit.get('name')}」。"]
+            pl = [str(x).strip() for x in (hit.get("pitch_lines") or []) if str(x).strip()]
+            if pl:
+                bits.append(pl[0])
+            elif hit.get("pitch"):
+                bits.append(str(hit.get("pitch")))
             if hit.get("fabric_short") or hit.get("fabric"):
                 bits.append(hit.get("fabric_short") or hit["fabric"])
-            if hit.get("on_body") or hit.get("pitch"):
-                bits.append(hit.get("on_body") or hit.get("pitch"))
-            await self._say("".join(bits))
+            det = [str(x).strip() for x in (hit.get("details") or []) if str(x).strip()]
+            if det:
+                bits.append(det[0])
+            elif hit.get("on_body"):
+                bits.append(str(hit.get("on_body")))
+            await self._say("".join(bits[:4]))
             try:
                 await dress_task
             except Exception:  # noqa: BLE001
@@ -659,9 +897,17 @@ class CommerceDirector:
 
         # 5) 点名某套但没说看 → 简要介绍
         if hit:
+            extra = ""
+            pl = [str(x).strip() for x in (hit.get("pitch_lines") or []) if str(x).strip()]
+            if pl:
+                extra = pl[0]
+            elif hit.get("pitch"):
+                extra = str(hit.get("pitch"))
+            who = (hit.get("who_for") or "").strip()
             await self._say(
-                f"{nick}，你说的是「{hit.get('short')}」。"
-                f"{hit.get('pitch') or ''} 想看上身扣「再看{hit.get('order') or ''}」，问尺码直接问。"
+                f"{nick}，你说的是「{hit.get('short')}」。{extra}"
+                + (f"{who}" if who else "")
+                + f"想看上身扣「再看{hit.get('order') or ''}」，问尺码面料搭配直接问。"
             )
             return
 
@@ -679,11 +925,12 @@ class CommerceDirector:
         guards = "；".join(cat.get("guardrails") or [])
         prompt = (
             f"【带货专场·弹幕】观众「{nick}」说：{text}\n"
-            f"你是服装专场主播，只能围绕下面目录回答，口语一两句，不超过60字。\n"
+            f"你是服装直播间主播小鱼。只围绕下面目录答，口语一两句，总共不超过45字。\n"
             f"目录：\n" + "\n".join(lines) + "\n"
             f"硬性规则：{guards}\n"
-            f"若对方要目录外的衣服/色情/脱衣/体脂羞辱/盯身体敏感部位：明确拒绝并拉回四套服装。"
-            f"若只是闲聊：短回并引导扣一到四看服装。不要承诺下单价格库存。"
+            f"写法：像真人带货，别书面腔，别「首先其次」，别自称AI。"
+            f"目录外衣服/色情/脱衣/嘲身材：一句拒并拉回四套。"
+            f"闲聊就短回，顺口提扣一到四。别瞎报价瞎报库存。"
         )
         try:
             sents = await asyncio.wait_for(
@@ -731,6 +978,17 @@ class CommerceDirector:
         aliases = [str(x) for x in (outfit.get("aliases") or []) if x]
         aliases += [str(outfit.get("short") or ""), str(outfit.get("order") or "")]
         return t in aliases or t in {f"第{a}套" for a in aliases}
+
+
+def _crop_dress_from_preview(preview: pathlib.Path, dress: pathlib.Path) -> None:
+    from PIL import Image, ImageEnhance
+    im = Image.open(preview).convert("RGB")
+    w, h = im.size
+    top = int(h * 0.20)
+    crop = im.crop((int(w * 0.05), top, int(w * 0.95), h))
+    crop = ImageEnhance.Contrast(crop).enhance(1.05)
+    dress.parent.mkdir(parents=True, exist_ok=True)
+    crop.save(dress, quality=93, optimize=True)
 
 
 # ── HTTP ─────────────────────────────────────────────────

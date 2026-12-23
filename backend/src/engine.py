@@ -53,7 +53,7 @@ def _ns() -> str:
 class Engine:
     # 代码版本标记: /api/health 会带出去 —— 用来确认"跑着的进程是不是最新代码"
     # (2026-10-09 反复出现"改了没生效"的误会: 进程内存里是启动那一刻的代码)
-    BUILD = "2026-12-14.bg-toggle.v27"
+    BUILD = "2026-12-15.live-balance.v32"
 
     def __init__(self):
         self.llm = llmmod.LLMClient(lambda: (appconf.load().get("llm") or {}))
@@ -101,6 +101,7 @@ class Engine:
         self._feed_lag_warn = 0.0           # 喂流落后告警节流
         self._feed_lag_n = 0                # 本场累计"喂流落后"次数(真卡顿指标)
         self._beat_last = 0.0               # 心跳: 上次看门狗拍打时刻(测事件循环卡顿)
+        self._smooth_until = 0.0            # 喂流/切形象压力期：暂缓自动动作
         self._dan_song_note = False         # 已提示过"歌在播, 弹幕排队"(只提示一次)
         self._dan_task: asyncio.Task | None = None
         self._chat_busy = False         # 用户打字聊天回复播报中 → 弹幕让位
@@ -785,6 +786,7 @@ class Engine:
             now = time.time()
             blocked = now - self._beat_last - 1.0
             if blocked > 1.2:
+                self._mark_feed_pressure(4.5)
                 if now - self._feed_lag_warn > 10:
                     self._feed_lag_warn = now
                     self._feed_lag_n += 1
@@ -1395,6 +1397,39 @@ class Engine:
         d.setdefault("step_order", "random")     # random=组内随机 / order=按顺序
         return d
 
+    def _mark_feed_pressure(self, seconds: float = 4.0) -> None:
+        """喂流/事件循环承压时延长「平滑窗」，自动动作让路。"""
+        try:
+            sec = max(0.5, float(seconds))
+        except Exception:  # noqa: BLE001
+            sec = 4.0
+        self._smooth_until = max(float(getattr(self, "_smooth_until", 0) or 0),
+                                 time.time() + sec)
+
+    def _auto_action_busy(self, *, allow_while_speaking: bool = True) -> str | None:
+        """自动动作应暂缓的原因；手点/贵宾不受此限。
+
+        默认允许说话时做动作（带货要边讲边比划，避免冷场）；
+        仅在换装/喂流压力/硬切冷却/队列拥堵时让路。
+        """
+        if self._dress_lock.locked():
+            return "dressing"
+        if not allow_while_speaking and self._speaking_now():
+            return "speaking"
+        now = time.time()
+        if now < float(getattr(self, "_smooth_until", 0) or 0):
+            return "feed_pressure"
+        cool = float(getattr(self, "_avatar_switch_cool_until", 0) or 0)
+        if now < cool:
+            return "avatar_switch"
+        try:
+            qmax = int((self._act_cfg() or {}).get("qmax") or 3)
+        except Exception:  # noqa: BLE001
+            qmax = 3
+        if len(self._act_q) >= max(2, qmax):
+            return "act_queue"
+        return None
+
     def _choreo_pause(self, seconds: float = 4.5) -> None:
         """让编排暂停 N 秒(高优先级动作, 如 99 钻贵宾动作, 要独占画面时用)。"""
         try:
@@ -1445,20 +1480,35 @@ class Engine:
                     if (bw := self._blocked_cmd(text, "choreo")):
                         print(f"[choreo] 🚫 跳过被屏蔽动作: {text} ← '{bw}'", flush=True)
                         continue
-                    # 2026-11-01: Vidu 一条动作动画 3~5 秒。发太快会在 Vidu 侧排队,
-                    # 观感是"卡在同一个动作反复演"。这里强制一个最小间隔(默认 3.5s)。
-                    # 2026-11-01 用户拍板: **不要最小间隔** —— 动作演到一半插入新动作反而更戏剧化,
-                    # 而且有些动作 1 秒就演完。默认 0 = 不设地板; 想限速就把 action.choreo_min_gap_s 调大。
+                    # 换装/喂流压力期让路；说话时仍可演（边讲边动，防冷场）
+                    _defer_deadline = loop.time() + 8.0
+                    while loop.time() < _defer_deadline:
+                        why = self._auto_action_busy(allow_while_speaking=True)
+                        if not why:
+                            break
+                        await asyncio.sleep(0.3)
+                    else:
+                        why = self._auto_action_busy(allow_while_speaking=True)
+                        if why:
+                            print(f"[choreo] ⏭ 跳过(让路超时·{why}): {text[:40]}", flush=True)
+                            continue
+                    # 最小间隔：防 Vidu 动作队列堵死；默认 2.6s（比纯流畅档更密一点）
                     try:
                         _min_gap = max(0.0, float((appconf.load().get("action") or {})
-                                                  .get("choreo_min_gap_s", 0)))
+                                                  .get("choreo_min_gap_s", 2.6)))
                     except Exception:                    # noqa: BLE001
-                        _min_gap = 0.0
+                        _min_gap = 2.6
                     if _min_gap > 0:
                         _wait = getattr(self, "_act_last", 0.0) + _min_gap - loop.time()
                         while _wait > 0:
-                            await asyncio.sleep(min(0.2, _wait))
+                            if self._auto_action_busy(allow_while_speaking=True):
+                                await asyncio.sleep(0.25)
+                            else:
+                                await asyncio.sleep(min(0.2, _wait))
                             _wait = getattr(self, "_act_last", 0.0) + _min_gap - loop.time()
+                    if (why := self._auto_action_busy(allow_while_speaking=True)):
+                        print(f"[choreo] ⏭ 发送前仍忙({why})，跳过: {text[:40]}", flush=True)
+                        continue
                     try:
                         await self._act_send(text, "choreo")
                         self._choreo_last_fire = time.time()
@@ -1471,7 +1521,7 @@ class Engine:
                         gap = float(gap) if gap is not None else cfg["step_gap_s"]
                     except Exception:                    # noqa: BLE001
                         gap = cfg["step_gap_s"]
-                    await asyncio.sleep(max(0.3, gap))
+                    await asyncio.sleep(max(0.5, gap))
                 self._choreo_runs += 1
                 self._choreo_step = 0
                 # 组间间隔: 从**最后一个动作结束后**起算
@@ -1515,6 +1565,23 @@ class Engine:
         _p, _t, _s = self._act_q[0]
         return self._act_gap_for(_t, _s)
 
+    @staticmethod
+    def _with_live_frame(text: str) -> str:
+        """服装直播构图：中景全身、人物约六成画面、不推近脸；禁热舞定格口令。"""
+        t = (text or "").strip()
+        if not t:
+            return t
+        low = t.lower()
+        for bad in ("热舞", "劲舞", "跳舞", "尬舞", "电臀", "扭胯", "定格", "pose"):
+            if bad in low:
+                return "向前自然走两步后站定看镜头，保持中景全身入画"
+        if any(k in t for k in ("全身入画", "中景", "镜头不推近", "不推近")):
+            return t
+        suffix = "，保持中景全身入画，人物约占画面六成，镜头不推近"
+        if len(t) + len(suffix) > 180:
+            return t
+        return t + suffix
+
     async def _act_send(self, text: str, source: str) -> None:
         """动作的**唯一出口**(type9): 发送 + 记时刻 + 回调登记。
         手动源(source="manual")发出后回调 on_action_fire —— 特效高亮/日志要反映
@@ -1522,9 +1589,10 @@ class Engine:
         ⭐ 下发前经 action_enrich 写实化：吃喝要有实物+咀嚼，道具不凭空、不穿模。"""
         from .action_enrich import enrich_action
         short = (text or "").strip()
-        payload = enrich_action(short)
+        framed = self._with_live_frame(short)
+        payload = enrich_action(framed)
         if payload != short:
-            print(f"[dmcmd] ✏ Vidu写实化: {short} → {payload[:60]}…", flush=True)
+            print(f"[dmcmd] ✏ Vidu写实化/构图: {short} → {payload[:70]}…", flush=True)
         try:
             await self.sig.send_input_text(payload)
         except Exception as e:  # noqa: BLE001
@@ -1810,6 +1878,13 @@ class Engine:
         async with self._dress_lock:
             # 专场进行中也允许手点换套（否则「再换一套」会一直失败）
             self._prompt_holder = who
+            # 换装期间清掉积压动作，并暂停编排，避免硬切瞬间 type9 抢算力卡顿
+            try:
+                self._act_q.clear()
+            except Exception:  # noqa: BLE001
+                pass
+            self._choreo_pause(10.0)
+            self._mark_feed_pressure(5.0)
             gap = float(self._avatar_switch_cool_until or 0) - time.time()
             if gap > 0.2:
                 print(f"[avatar] 连续切换间隔 {gap:.1f}s", flush=True)
@@ -1842,24 +1917,28 @@ class Engine:
                     final = res
                     break
                 await asyncio.sleep(0.25)
-            await asyncio.sleep(max(3.0, float(settle_s)))
+            # 硬切后略稳住再开口/动作；过长 settle 会拖慢场次
+            await asyncio.sleep(max(2.2, min(3.5, float(settle_s))))
             self._prompt_mounted = []
             self._bg_active = False
-            self._avatar_switch_cool_until = time.time() + 8.0
+            # 硬切后冷却，避免连切叠卡；编排再让 4s
+            self._avatar_switch_cool_until = time.time() + 6.0
+            self._choreo_pause(4.0)
+            self._mark_feed_pressure(3.0)
             ok = bool(final.get("success")) if final.get("success") is not None else True
-            print(f"[avatar] switch_outfit ok={ok} id={aid or uri[:40]} holder={who} seq={seq}",
+            print(f"[avatar] hard-switch ok={ok} id={aid or uri[:40]} holder={who} seq={seq}",
                   flush=True)
-            self.tr_add("sys", f"🖼 已切到试穿形象 {aid or 'image'}")
+            self.tr_add("sys", f"🖼 整形象硬切 {aid or 'image'}")
             # 切整形象后：先让新形象稳住，再按官方 R2V 重挂背景（可延迟补挂一次）
             bg_cfg = appconf.load().get("background") or {}
             if ok and bg_cfg.get("enabled", True) and bg_cfg.get("reapply_after_avatar_switch", True):
-                await asyncio.sleep(2.8)
+                await asyncio.sleep(2.5)
                 try:
                     await self.apply_session_background(
-                        reason="after_avatar", force=True, settle_s=2.5)
+                        reason="after_avatar", force=True, settle_s=2.0)
                 except Exception as e:  # noqa: BLE001
                     print(f"[bg] after avatar: {e}", flush=True)
-                asyncio.create_task(self._bg_reapply_later(reason="after_avatar_retry", delay_s=7.0))
+                asyncio.create_task(self._bg_reapply_later(reason="after_avatar_retry", delay_s=8.0))
             return {"ok": ok, "mode": "switch_avatar", "avatar_id": aid,
                     "seq_id": seq, "final": final, "final_ok": ok, "holder": who}
 
@@ -1886,6 +1965,9 @@ class Engine:
                 item = {"content": t[:200]}
                 if m.get("name"):
                     item["name"] = str(m.get("name"))[:200]
+                desc = str(m.get("description") or "").strip()
+                if desc:
+                    item["description"] = desc[:100]
                 try:
                     w = float(m.get("weight", 1))
                     item["weight"] = max(0.1, min(10.0, w))
@@ -1893,15 +1975,28 @@ class Engine:
                     item["weight"] = 1.0
                 motions.append(item)
         if not motions:
-            # 带货默认动作池（自然语言 type 语义，交给平台 idle）
+            # 带货默认动作池：走动优先 + 中景全身构图（官方 idle_motion；播报中不插）
             motions = [
-                {"content": "面对镜头轻轻点头微笑", "name": "点头", "weight": 1.2},
-                {"content": "自然歪头看向镜头", "name": "歪头", "weight": 1.0},
-                {"content": "双手在身侧轻轻比划一下衣服版型", "name": "比划", "weight": 1.1},
-                {"content": "侧身半步展示全身造型再回正", "name": "侧身", "weight": 1.0},
-                {"content": "对镜头轻轻挥手打个招呼", "name": "挥手", "weight": 0.9},
-                {"content": "抬手整理一下袖口或衣领", "name": "整理", "weight": 1.0},
-                {"content": "身体微微前倾像在看弹幕", "name": "看弹幕", "weight": 1.0},
+                {"content": "向前自然走两步后站定看镜头，保持中景全身入画",
+                 "name": "前走", "weight": 1.8, "description": "适合避免罚站、走动展示时"},
+                {"content": "向左横移两步再走回画面中央看镜头，保持全身入画",
+                 "name": "左移", "weight": 1.5, "description": "适合走动换位展示时"},
+                {"content": "向右横移两步再走回画面中央看镜头，保持全身入画",
+                 "name": "右移", "weight": 1.5, "description": "适合走动换位展示时"},
+                {"content": "边向前走边抬手介绍身上衣服，保持全身入画",
+                 "name": "边走边讲", "weight": 1.6, "description": "适合边走边介绍时"},
+                {"content": "侧身走两步展示全身再回正看镜头，镜头不推近",
+                 "name": "侧走", "weight": 1.5, "description": "适合展示全身时"},
+                {"content": "面向镜头微笑点头，保持中景全身入画",
+                 "name": "点头", "weight": 1.2, "description": "适合介绍卖点时"},
+                {"content": "双手在腰侧比划版型和长度，保持全身入画",
+                 "name": "比划", "weight": 1.2, "description": "适合讲版型时"},
+                {"content": "双手捧着衣摆轻轻抖开展示面料，保持全身入画",
+                 "name": "抖摆", "weight": 1.0, "description": "适合讲面料时"},
+                {"content": "对镜头轻轻挥手，保持中景全身入画",
+                 "name": "挥手", "weight": 0.8, "description": "适合打招呼时"},
+                {"content": "抬手整理衣领或袖口，保持中景构图",
+                 "name": "整理", "weight": 1.0, "description": "适合讲面料细节时"},
             ]
         src = str(raw.get("source") or "mixed").strip().lower()
         if src not in ("default", "custom", "mixed"):
@@ -1978,7 +2073,11 @@ class Engine:
         # 已挂其它参考图(换装/商品)时不要单独切背景，否则会顶掉
         others = [x for x in (self._prompt_mounted or [])
                   if x and not str(x).startswith("live-bg")]
-        if others and reason not in ("start", "after_avatar", "after_avatar_retry", "manual", "upload"):
+        if others and reason not in (
+            "start", "after_avatar", "after_avatar_retry", "after_garment",
+            "manual", "upload",
+        ):
+            # 换装后挂景：允许顶掉旧 garment 参考，优先固定背景
             return {"ok": False, "skipped": "other_refs", "mounted": others}
         if self._bg_active and not force:
             return {"ok": True, "skipped": "already", "active": True}
@@ -2278,6 +2377,7 @@ class Engine:
             elif delay < -0.3:
                 # 落后 >300ms = 事件循环被别的活卡住了(弹幕洪峰/磁盘 IO/TTS 合成…)
                 # 这时 Vidu 侧缓冲会吃不饱 → 听感"断断续续"。留证据(10 秒最多一条)
+                self._mark_feed_pressure(3.5)
                 now = time.time()
                 if now - self._feed_lag_warn > 10:
                     self._feed_lag_warn = now
@@ -2289,6 +2389,8 @@ class Engine:
                 if -delay > _late_max:
                     _late_max = -delay
         if _late_n:
+            if _late_max >= 0.18:
+                self._mark_feed_pressure(2.5)
             print(f"[feed] 音频{audio.pcm_seconds(pcm):.1f}s 迟到块 {_late_n} 个, 最大 {_late_max * 1000:.0f}ms",
                   flush=True)
         return True
